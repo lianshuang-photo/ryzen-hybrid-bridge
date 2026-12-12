@@ -14,7 +14,7 @@ FastFlowLM 处理 512 对齐的输入前缀（默认把不超过 `--max-gpu-tail
 - [FastFlowLM v1.0.15](https://github.com/ROCm/FastFlowLM/releases/tag/v1.0.15) 和对应的开发源码 `c8106a253a55`，Linux 使用 XRT 版及开发头文件。
 - [QVAC llama.cpp 源码 `v12429.2.0`](https://github.com/tetherto/qvac-fabric-llm.cpp/tree/v12429.2.0)，以及匹配的 [QVAC Fabric 0.38.0 Linux runtime](https://www.npmjs.com/package/@qvac/fabric-linux-x64/v/0.38.0) CPU、Vulkan 插件。桥接写入的序列状态布局与这个版本绑定。Linux 解码器构建使用 CMake、Ninja、clang++ 和匹配的 libc++。
 - Python 和 `pip install -r requirements.txt`。转换权重另需 FastFlowLM dev kit 的 Python 依赖。
-- 一份 Qwen3.5-4B GGUF、一份官方 Qwen3.5-4B-NPU2 模型模板，以及用同一份 GGUF 转出的 FastFlowLM 模型目录。
+- 一份 Qwen3.5-4B（或 Qwen3.5-9B）GGUF、对应的官方 NPU2 模型模板，以及用同一份 GGUF 转出的 FastFlowLM 模型目录；运行 9B 时建议先用 `tools/prepare_9b_xclbins.py` 组装 `Qwen3.5-9B-Acc16-NPU2` 内核目录。
 
 ## Linux 构建和复现
 
@@ -51,5 +51,6 @@ pytest
 ~~~
 
 - [890M 复测数据](docs/benchmark.md)
+- [Qwen3.5-9B 启用与 MoE 模型实测对比](docs/models-and-moe.md)
 - [Windows 移植与验证](docs/windows.md)
 - [Cherry Studio 接入说明](docs/cherry-studio.md)
