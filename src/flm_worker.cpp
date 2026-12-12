@@ -601,9 +601,42 @@ static std::string bridge_format() {
     return env ? std::string(env) : std::string("flm2");
 }
 
+static bool prefix_cache_enabled() {
+    const char* env = std::getenv("FLM_BRIDGE_PREFIX_CACHE");
+    return env && std::strcmp(env, "1") == 0;
+}
+
+struct NpuPrefixCache {
+    static constexpr size_t kMaxSlots = 2;
+
+    struct Slot {
+        std::unique_ptr<flm_state, void (*)(flm_state*)> state;
+        std::vector<int> tokens;
+        uint64_t stamp = 0;
+
+        explicit Slot(void (*free_fn)(flm_state*)) : state(nullptr, free_fn) {}
+    };
+
+    Slot slots[kMaxSlots];
+    std::vector<int> live_tokens;
+    uint64_t clock = 0;
+
+    explicit NpuPrefixCache(const flm_state_api* api)
+        : slots{Slot(api->state_free), Slot(api->state_free)} {}
+
+    void clear(causal_lm* engine) {
+        engine->clear_context();
+        live_tokens.clear();
+        for (auto& slot : slots) {
+            slot.tokens.clear();
+            slot.stamp = 0;
+        }
+    }
+};
+
 static void process_request(causal_lm* engine, const flm_state_api* api,
                             const std::filesystem::path& work,
-                            std::unique_ptr<flm_state, void (*)(flm_state*)>& cached_state) {
+                            NpuPrefixCache& npu_cache) {
     std::vector<int> tokens;
     {
         const auto path = work / "in-flight.tokens";
@@ -618,23 +651,89 @@ static void process_request(causal_lm* engine, const flm_state_api* api,
     }
 
     const auto start = Clock::now();
-    engine->clear_context();
+    const bool use_cache = prefix_cache_enabled();
+    size_t resume_from = 0;
+    if (!use_cache) {
+        npu_cache.live_tokens.clear();
+        engine->clear_context();
+    } else {
+        if (!npu_cache.live_tokens.empty() && npu_cache.live_tokens.size() < tokens.size() &&
+            engine->get_current_context_length() == static_cast<int>(npu_cache.live_tokens.size()) &&
+            std::equal(npu_cache.live_tokens.begin(), npu_cache.live_tokens.end(), tokens.begin())) {
+            resume_from = npu_cache.live_tokens.size();
+        }
+        NpuPrefixCache::Slot* best_slot = nullptr;
+        for (auto& slot : npu_cache.slots) {
+            if (slot.tokens.empty() || slot.tokens.size() >= tokens.size() || slot.tokens.size() <= resume_from) {
+                continue;
+            }
+            if (std::equal(slot.tokens.begin(), slot.tokens.end(), tokens.begin())) {
+                if (!best_slot || slot.tokens.size() > best_slot->tokens.size()) {
+                    best_slot = &slot;
+                }
+            }
+        }
+        if (best_slot && best_slot->state) {
+            if (api->state_write(engine, best_slot->state.get()) == static_cast<int>(best_slot->tokens.size())) {
+                resume_from = best_slot->tokens.size();
+                best_slot->stamp = ++npu_cache.clock;
+            } else {
+                npu_cache.clear(engine);
+                resume_from = 0;
+            }
+        } else {
+            if (resume_from > 0) {
+                for (auto& slot : npu_cache.slots) {
+                    if (slot.tokens == npu_cache.live_tokens) {
+                        slot.stamp = ++npu_cache.clock;
+                    }
+                }
+            } else {
+                engine->clear_context();
+            }
+        }
+    }
+
+    npu_cache.live_tokens.clear();
     constexpr size_t prefill_chunk = 4096;
-    for (size_t begin = 0; begin < tokens.size(); begin += prefill_chunk) {
+    for (size_t begin = resume_from; begin < tokens.size(); begin += prefill_chunk) {
         const size_t end = std::min(tokens.size(), begin + prefill_chunk);
         std::vector<int> part(tokens.begin() + begin, tokens.begin() + end);
         engine->prefill(part, nullptr);
     }
+    if (use_cache) {
+        npu_cache.live_tokens = tokens;
+    }
     const auto prefill_finished = Clock::now();
     const double prefill_s = std::chrono::duration<double>(prefill_finished - start).count();
 
-    if (!cached_state) {
-        cached_state.reset(api->state_new(engine));
+    NpuPrefixCache::Slot* dst = &npu_cache.slots[0];
+    if (use_cache) {
+        dst = nullptr;
+        for (auto& slot : npu_cache.slots) {
+            if (slot.tokens == tokens) {
+                dst = &slot;
+                break;
+            }
+            if (slot.tokens.empty()) {
+                dst = &slot;
+                break;
+            }
+            if (!dst || slot.stamp < dst->stamp) {
+                dst = &slot;
+            }
+        }
+        if (!dst) dst = &npu_cache.slots[0];
     }
-    if (!cached_state || api->state_read(engine, cached_state.get(), 0) != static_cast<int>(tokens.size())) {
+    dst->tokens.clear();
+    dst->stamp = 0;
+    if (!dst->state) {
+        dst->state.reset(api->state_new(engine));
+    }
+    if (!dst->state || api->state_read(engine, dst->state.get(), 0) != static_cast<int>(tokens.size())) {
         throw std::runtime_error("FastFlowLM did not export the complete prefix");
     }
-    const auto& context = *reinterpret_cast<const hybrid_engine_state*>(cached_state.get());
+    const auto& context = *reinterpret_cast<const hybrid_engine_state*>(dst->state.get());
     if (!context.filled || context.kv_from != 0 || context.state.size() != kLayerCount ||
         context.kv_k.size() != kLayerCount || context.kv_v.size() != kLayerCount) {
         throw std::runtime_error("unexpected Qwen3.5-4B snapshot layout");
@@ -651,19 +750,25 @@ static void process_request(causal_lm* engine, const flm_state_api* api,
             std::filesystem::remove(part_path, ec);
             throw std::runtime_error("FastFlowLM state contains NaN or Inf");
         }
+        if (use_cache) {
+            dst->tokens = tokens;
+            dst->stamp = ++npu_cache.clock;
+        }
         const double snapshot_s = seconds(prefill_finished);
-        char meta_buf[256];
+        char meta_buf[320];
         std::snprintf(meta_buf, sizeof(meta_buf),
-                      "{\"npu_prefill_tokens\":%zu,\"prefill_s\":%.9f,\"snapshot_s\":%.9f,"
+                      "{\"npu_prefill_tokens\":%zu,\"npu_cached_tokens\":%zu,"
+                      "\"prefill_s\":%.9f,\"snapshot_s\":%.9f,"
                       "\"checkpoint_bytes\":%zu,\"kv_type\":\"%s\"}",
-                      tokens.size(), prefill_s, snapshot_s, total_bytes, bf16_kv ? "bf16" : "f16");
+                      tokens.size(), resume_from, prefill_s, snapshot_s, total_bytes, bf16_kv ? "bf16" : "f16");
         publish_text(work / "meta.json", meta_buf);
         std::filesystem::rename(part_path, work / "vulkan.bin");
-        std::fprintf(stderr, "BRIDGE exported %zu NPU tokens (%s) in %.3fs, direct+write %.3fs\n",
-                     tokens.size(), bf16_kv ? "bf16" : "f16", prefill_s, snapshot_s);
+        std::fprintf(stderr, "BRIDGE exported %zu NPU tokens (%s, cached %zu) in %.3fs, direct+write %.3fs\n",
+                     tokens.size(), bf16_kv ? "bf16" : "f16", resume_from, prefill_s, snapshot_s);
         return;
     }
 
+    double flm2_snapshot_s = 0.0;
     {
         std::ofstream output(work / "state.part", std::ios::binary);
         write_value(output, kFlmSnapshotMagic);
@@ -680,14 +785,25 @@ static void process_request(causal_lm* engine, const flm_state_api* api,
         }
         output.flush();
         if (!output) throw std::runtime_error("could not save FastFlowLM state");
+        flm2_snapshot_s = seconds(prefill_finished);
         output.seekp(snapshot_offset);
-        write_value(output, seconds(prefill_finished));
+        write_value(output, flm2_snapshot_s);
         output.close();
         if (!output) throw std::runtime_error("could not save FastFlowLM state");
     }
+    if (use_cache) {
+        dst->tokens = tokens;
+        dst->stamp = ++npu_cache.clock;
+    }
+    char meta_buf[256];
+    std::snprintf(meta_buf, sizeof(meta_buf),
+                  "{\"npu_prefill_tokens\":%zu,\"npu_cached_tokens\":%zu,"
+                  "\"prefill_s\":%.9f,\"snapshot_s\":%.9f}",
+                  tokens.size(), resume_from, prefill_s, flm2_snapshot_s);
+    publish_text(work / "meta.json", meta_buf);
     std::filesystem::rename(work / "state.part", work / "state.bin");
     std::fprintf(stderr, "BRIDGE exported %zu NPU tokens in %.3fs, snapshot+write %.3fs\n",
-                 tokens.size(), prefill_s, seconds(prefill_finished));
+                 tokens.size(), prefill_s, flm2_snapshot_s);
 }
 
 static std::string format_request_error(const char* detail) {
@@ -704,35 +820,42 @@ static std::string format_request_error(const char* detail) {
 
 static void serve(causal_lm* engine, const flm_state_api* api, const std::filesystem::path& work) {
     if (api->version != 1) throw std::runtime_error("unrecognized FastFlowLM state API");
-    std::unique_ptr<flm_state, void (*)(flm_state*)> cached_state(nullptr, api->state_free);
+    NpuPrefixCache npu_cache(api);
     publish_text(work / "attached", "2");
     for (;;) {
         std::error_code ec;
-        if (std::filesystem::exists(work / "quit", ec)) break;
-        std::filesystem::directory_iterator it(work, ec);
-        if (!ec) {
-            for (const auto& entry : it) {
-                const auto& request = entry.path();
-                if (request.filename().native().find(std::filesystem::path("request-").native()) != 0) continue;
-                if (std::filesystem::exists(work / "quit", ec)) break;
+        if (std::filesystem::exists(work / "quit", ec) && !ec) break;
+        try {
+            std::filesystem::directory_iterator it(work, ec);
+            if (!ec) {
+                for (const auto& entry : it) {
+                    const auto& request = entry.path();
+                    if (request.filename().native().find(std::filesystem::path("request-").native()) != 0) continue;
+                    if (std::filesystem::exists(work / "quit", ec) && !ec) break;
 
-                std::error_code rename_ec;
-                std::filesystem::rename(request / "request.tokens", request / "in-flight.tokens", rename_ec);
-                if (rename_ec) continue;
-                try {
-                    process_request(engine, api, request, cached_state);
-                } catch (const std::exception& e) {
-                    std::fprintf(stderr, "BRIDGE_NPU_ERROR %s\n", e.what());
-                    std::fflush(stderr);
-                    for (const char* part : {"vulkan.part", "state.part", "meta.json.part"}) {
-                        cleanup_partial_file(request / part);
-                    }
+                    std::error_code rename_ec;
+                    std::filesystem::rename(request / "request.tokens", request / "in-flight.tokens", rename_ec);
+                    if (rename_ec) continue;
                     try {
-                        publish_text(request / "error", format_request_error(e.what()));
-                    } catch (const std::exception&) {
+                        process_request(engine, api, request, npu_cache);
+                    } catch (const std::exception& e) {
+                        npu_cache.live_tokens.clear();
+                        std::fprintf(stderr, "BRIDGE_NPU_ERROR %s\n", e.what());
+                        std::fflush(stderr);
+                        for (const char* part : {"vulkan.part", "state.part", "meta.json.part"}) {
+                            cleanup_partial_file(request / part);
+                        }
+                        try {
+                            publish_text(request / "error", format_request_error(e.what()));
+                        } catch (const std::exception&) {
+                        }
                     }
                 }
             }
+        } catch (const std::exception& e) {
+            npu_cache.live_tokens.clear();
+            std::fprintf(stderr, "BRIDGE_NPU_ERROR %s\n", e.what());
+            std::fflush(stderr);
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }

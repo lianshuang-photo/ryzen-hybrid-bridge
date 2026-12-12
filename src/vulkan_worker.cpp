@@ -1,5 +1,6 @@
 #include "llama.h"
 #include "ggml-backend.h"
+#include "prefix_cache.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -275,12 +276,13 @@ static Model load_model(const char* path, ggml_backend_dev_t* devices) {
     return model;
 }
 
-static Context make_context(llama_model* model, int batch, int ubatch, ggml_type kv_type) {
+static Context make_context(llama_model* model, int batch, int ubatch, ggml_type kv_type, int seq_max) {
     auto params = llama_context_default_params();
     params.n_ctx = 32768;
     params.n_batch = batch;
     params.n_ubatch = ubatch;
-    params.n_seq_max = 1;
+    params.n_seq_max = static_cast<uint32_t>(seq_max);
+    params.kv_unified = seq_max > 1;
     params.n_threads = params.n_threads_batch = 8;
     params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
     params.type_k = params.type_v = kv_type;
@@ -293,10 +295,17 @@ static std::vector<llama_token> tokenize(const llama_vocab* vocab, const std::fi
     std::ifstream input(path, std::ios::binary);
     require(bool(input), "cannot read prompt");
     std::string body((std::istreambuf_iterator<char>(input)), {});
-    std::string prompt = "<|im_start|>user\n" + body + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    const bool raw_chatml = body.rfind("<|im_start|>", 0) == 0;
+    if (raw_chatml) {
+        require(ryzen_bridge_cache::validate_raw_chatml(body),
+                "raw ChatML prompt must end with an open <|im_start|>assistant turn");
+    }
+    std::string prompt = raw_chatml
+        ? body
+        : "<|im_start|>user\n" + body + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
     std::vector<llama_token> tokens(prompt.size() + 4);
     auto n = llama_tokenize(vocab, prompt.data(), static_cast<int32_t>(prompt.size()),
-                            tokens.data(), static_cast<int32_t>(tokens.size()), true, true);
+                            tokens.data(), static_cast<int32_t>(tokens.size()), !raw_chatml, true);
     require(n > 2 && n < 32768, "invalid token count");
     tokens.resize(static_cast<size_t>(n));
     return tokens;
@@ -319,29 +328,115 @@ static void export_reference(llama_context* gpu, std::vector<llama_token>& token
     require(bool(output), "GPU state write failed");
 }
 
-static void generate(llama_context* gpu, const llama_vocab* vocab, std::vector<llama_token>& tokens,
-                     int batch, int max_output, const std::string& state_file, size_t npu_tokens) {
+using PrefixMatch = ryzen_bridge_cache::PrefixMatch;
+
+struct LlamaMemoryOps {
+    llama_memory_t mem = nullptr;
+
+    void clear() { llama_memory_clear(mem, true); }
+
+    bool verify_seq(int seq_id, size_t expected_len) const {
+        return expected_len > 0 &&
+               llama_memory_seq_pos_max(mem, seq_id) == static_cast<llama_pos>(expected_len) - 1;
+    }
+
+    void seq_rm(int seq_id) { llama_memory_seq_rm(mem, seq_id, -1, -1); }
+    void seq_cp(int src, int dst) { llama_memory_seq_cp(mem, src, dst, -1, -1); }
+};
+
+using GpuPrefixCache = ryzen_bridge_cache::PrefixCache<LlamaMemoryOps, llama_token>;
+
+static void generate(llama_context* gpu, const llama_vocab* vocab, GpuPrefixCache& cache,
+                     std::vector<llama_token>& tokens, int batch, int max_output,
+                     const std::string& state_file, size_t npu_tokens,
+                     bool use_cache, PrefixMatch precomputed_hit) {
     const bool bridged = !state_file.empty();
     std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> sampler(llama_sampler_init_greedy(), llama_sampler_free);
     const auto start = Clock::now();
-    llama_memory_clear(llama_get_memory(gpu), true);
-    double import_s = 0;
+    double import_s = 0.0;
+    double cache_restore_s = 0.0;
     size_t gpu_prefill = tokens.size();
-    if (bridged) {
+    size_t gpu_cached = 0;
+    LlamaMemoryOps ops{llama_get_memory(gpu)};
+
+    if (!use_cache) {
+        cache.clear(ops);
+        if (bridged) {
+            require(npu_tokens > 0 && npu_tokens < tokens.size(), "invalid NPU prefix length");
+            {
+                MappedFile mapped(std::filesystem::u8path(state_file));
+                require(llama_state_seq_set_data(gpu, mapped.data(), mapped.size(), 0) == mapped.size(),
+                        "Vulkan rejected converted state");
+            }
+            llama_synchronize(gpu);
+            require(ops.verify_seq(0, npu_tokens), "Vulkan did not restore exact prefix length");
+            import_s = seconds(start);
+            gpu_prefill = tokens.size() - npu_tokens;
+            evaluate(gpu, tokens.data() + npu_tokens, static_cast<int>(gpu_prefill), batch);
+        } else {
+            evaluate(gpu, tokens.data(), static_cast<int>(tokens.size()), batch);
+        }
+    } else if (bridged) {
         require(npu_tokens > 0 && npu_tokens < tokens.size(), "invalid NPU prefix length");
+        ops.seq_rm(0);
+        cache.reset_seq0_fresh();
+        cache.ensure_capacity(ops, tokens.size() + static_cast<size_t>(max_output), -1);
         {
             MappedFile mapped(std::filesystem::u8path(state_file));
             require(llama_state_seq_set_data(gpu, mapped.data(), mapped.size(), 0) == mapped.size(),
                     "Vulkan rejected converted state");
         }
         llama_synchronize(gpu);
-        require(llama_memory_seq_pos_max(llama_get_memory(gpu), 0) == static_cast<int>(npu_tokens) - 1,
-                "Vulkan did not restore exact prefix length");
+        require(ops.verify_seq(0, npu_tokens), "Vulkan did not restore exact prefix length");
         import_s = seconds(start);
+        cache.reset_seq0_fresh(tokens.data(), npu_tokens);
+        cache.save_from_seq0(ops);
         gpu_prefill = tokens.size() - npu_tokens;
         evaluate(gpu, tokens.data() + npu_tokens, static_cast<int>(gpu_prefill), batch);
+        cache.record_seq0_eval(tokens.data() + npu_tokens, gpu_prefill);
+        if (tokens.size() >= npu_tokens + GpuPrefixCache::kMinSlotGain) {
+            cache.save_from_seq0(ops);
+        }
     } else {
-        evaluate(gpu, tokens.data(), static_cast<int>(tokens.size()), batch);
+        PrefixMatch hit = precomputed_hit;
+        if (hit.source_seq < 0 || !cache.verify_seq(ops, hit.source_seq, hit.matched_tokens)) {
+            hit = cache.find_best(ops, tokens);
+        }
+        if (hit.source_seq != 0) {
+            ops.seq_rm(0);
+            cache.reset_seq0_fresh();
+        }
+        const size_t new_unshared =
+            (hit.source_seq >= 0 ? tokens.size() - hit.matched_tokens : tokens.size()) +
+            static_cast<size_t>(max_output);
+        cache.ensure_capacity(ops, new_unshared, hit.source_seq);
+        if (hit.source_seq >= 0) {
+            require(cache.restore_to_seq0(ops, hit.source_seq, hit.matched_tokens),
+                    "Vulkan failed to restore cached prefix slot");
+            gpu_cached = hit.matched_tokens;
+            cache_restore_s = seconds(start);
+        } else {
+            gpu_cached = 0;
+        }
+        gpu_prefill = tokens.size() - gpu_cached;
+        const size_t aligned = ryzen_bridge_cache::plan_aligned_anchor(
+            tokens.size(), gpu_cached, GpuPrefixCache::kMinSlotGain);
+        if (aligned > 0) {
+            evaluate(gpu, tokens.data() + gpu_cached, static_cast<int>(aligned - gpu_cached), batch);
+            cache.record_seq0_eval(tokens.data() + gpu_cached, aligned - gpu_cached);
+            cache.save_from_seq0(ops);
+            evaluate(gpu, tokens.data() + aligned, static_cast<int>(tokens.size() - aligned), batch);
+            cache.record_seq0_eval(tokens.data() + aligned, tokens.size() - aligned);
+            if (tokens.size() >= aligned + GpuPrefixCache::kMinSlotGain) {
+                cache.save_from_seq0(ops);
+            }
+        } else {
+            evaluate(gpu, tokens.data() + gpu_cached, static_cast<int>(gpu_prefill), batch);
+            cache.record_seq0_eval(tokens.data() + gpu_cached, gpu_prefill);
+            if (tokens.size() >= gpu_cached + GpuPrefixCache::kMinSlotGain) {
+                cache.save_from_seq0(ops);
+            }
+        }
     }
 
     double first = 0, last = 0;
@@ -362,28 +457,36 @@ static void generate(llama_context* gpu, const llama_vocab* vocab, std::vector<l
         int n = llama_token_to_piece(vocab, next, piece, sizeof(piece), 0, false);
         if (n > 0) output.append(piece, static_cast<size_t>(n));
         ++count;
-        if (i + 1 < max_output) evaluate(gpu, &next, 1, 1);
+        if (i + 1 < max_output) {
+            evaluate(gpu, &next, 1, 1);
+            if (use_cache) cache.record_seq0_eval(&next, 1);
+        }
     }
 
     const double tps = last > first ? (count - 1) / (last - first) : 0;
     for (char& c : output) if (c == '\n' || c == '\r') c = ' ';
-    printf("ANSWER %s\nRESULT {\"mode\":\"%s\",\"input\":%zu,\"gpu_prefill_tokens\":%zu,\"generated\":%d,"
-           "\"prefix_import_s\":%.6f,\"decode_tps\":%.6f,\"first_id\":%d}\n",
-           output.c_str(), bridged ? "split" : "gpu", tokens.size(), gpu_prefill,
-           count, import_s, tps, first_id);
+    printf("ANSWER %s\nRESULT {\"mode\":\"%s\",\"input\":%zu,\"gpu_prefill_tokens\":%zu,\"gpu_cached_tokens\":%zu,"
+           "\"generated\":%d,\"prefix_import_s\":%.6f,\"cache_restore_s\":%.6f,\"decode_tps\":%.6f,\"first_id\":%d}\n",
+           output.c_str(), bridged ? "split" : "gpu", tokens.size(), gpu_prefill, gpu_cached,
+           count, import_s, cache_restore_s, tps, first_id);
     fflush(stdout);
 }
 
 static int run_worker(const std::vector<std::string>& args) {
-    if (args.size() != 6 && args.size() != 7) {
-        std::fprintf(stderr, "Usage: vulkan-worker CPU_BACKEND VULKAN_BACKEND GGUF BATCH UBATCH [f16|bf16]\n");
+    if (args.size() < 6 || args.size() > 8) {
+        std::fprintf(stderr, "Usage: vulkan-worker CPU_BACKEND VULKAN_BACKEND GGUF BATCH UBATCH [f16|bf16] [SEQ_MAX]\n");
         return 2;
     }
     try {
         ggml_type kv_type = GGML_TYPE_F16;
-        if (args.size() == 7) {
+        if (args.size() >= 7) {
             if (args[6] == "bf16") kv_type = GGML_TYPE_BF16;
             else if (args[6] != "f16") throw std::runtime_error("unsupported KV cache type");
+        }
+        int seq_max = 1;
+        if (args.size() == 8) {
+            seq_max = std::stoi(args[7]);
+            require(seq_max >= 1 && seq_max <= 16, "invalid sequence slot count");
         }
         require(load_backend_module(args[1]) != nullptr, "CPU backend load failed");
         require(load_backend_module(args[2]) != nullptr, "Vulkan backend load failed");
@@ -393,13 +496,17 @@ static int run_worker(const std::vector<std::string>& args) {
         ggml_backend_dev_t gpu_list[] = {gpu_dev, nullptr};
         auto model = load_model(args[3].c_str(), gpu_list);
         const int batch = std::stoi(args[4]);
-        auto gpu = make_context(model.get(), batch, std::stoi(args[5]), kv_type);
+        auto gpu = make_context(model.get(), batch, std::stoi(args[5]), kv_type, seq_max);
         auto vocab = llama_model_get_vocab(model.get());
         struct PreparedPrompt {
             std::filesystem::path request;
             std::vector<llama_token> tokens;
             size_t npu_tokens = 0;
+            bool use_cache = false;
+            PrefixMatch hit{};
         };
+        GpuPrefixCache cache(static_cast<size_t>(seq_max - 1));
+        LlamaMemoryOps ops{llama_get_memory(gpu.get())};
         std::optional<PreparedPrompt> prepared;
         std::cout << "READY" << std::endl;
         for (std::string line; std::getline(std::cin, line);) {
@@ -407,18 +514,31 @@ static int run_worker(const std::vector<std::string>& args) {
             std::string mode, prompt, state;
             request >> mode;
             if (mode == "quit") break;
+            if (mode == "reset") {
+                cache.clear(ops);
+                prepared.reset();
+                std::puts("RESET");
+                std::fflush(stdout);
+                continue;
+            }
             require(bool(request >> std::quoted(prompt) >> std::quoted(state)), "invalid request arguments");
             const auto state_path = std::filesystem::u8path(state);
             std::vector<llama_token> tokens;
             size_t npu_tokens = 0;
+            bool prepared_cache = false;
+            PrefixMatch prepared_hit;
             if (mode == "split") {
                 require(prepared && prepared->request == state_path.parent_path() && prepared->npu_tokens > 0,
                         "split request has no matching prepared tokens");
                 tokens = std::move(prepared->tokens);
                 npu_tokens = prepared->npu_tokens;
+                prepared_cache = prepared->use_cache;
+                prepared_hit = prepared->hit;
                 prepared.reset();
             } else if (mode == "gpu" && prompt == "-" && prepared && !prepared->tokens.empty()) {
                 tokens = std::move(prepared->tokens);
+                prepared_cache = prepared->use_cache;
+                prepared_hit = prepared->hit;
                 prepared.reset();
             } else {
                 prepared.reset();
@@ -427,11 +547,20 @@ static int run_worker(const std::vector<std::string>& args) {
             if (mode == "tokens") {
                 size_t max_gpu_tail = 0;
                 size_t min_bridge_tokens = 0;
+                size_t max_gpu_delta = 0;
                 if (request >> max_gpu_tail) {
-                    if (!(request >> min_bridge_tokens)) min_bridge_tokens = 0;
+                    if (request >> min_bridge_tokens) {
+                        if (!(request >> max_gpu_delta)) max_gpu_delta = 0;
+                    } else {
+                        min_bridge_tokens = 0;
+                    }
                 }
-                if (min_bridge_tokens > 0 && tokens.size() < min_bridge_tokens) {
-                    prepared = PreparedPrompt{state_path.parent_path(), std::move(tokens), 0};
+                if (max_gpu_delta > 0) require(seq_max > 1, "prefix cache requires SEQ_MAX > 1");
+                const PrefixMatch hit = (max_gpu_delta > 0) ? cache.find_best(ops, tokens) : PrefixMatch{};
+                const bool cache_delta_hit = max_gpu_delta > 0 && hit.source_seq >= 0 &&
+                                             (tokens.size() - hit.matched_tokens) <= max_gpu_delta;
+                if ((min_bridge_tokens > 0 && tokens.size() < min_bridge_tokens) || cache_delta_hit) {
+                    prepared = PreparedPrompt{state_path.parent_path(), std::move(tokens), 0, max_gpu_delta > 0, hit};
                     printf("TOKENS %zu 0\n", prepared->tokens.size());
                     fflush(stdout);
                     continue;
@@ -450,13 +579,13 @@ static int run_worker(const std::vector<std::string>& args) {
                 output.close();
                 require(bool(output), "could not write token IDs");
                 std::filesystem::rename(part, state_path);
-                prepared = PreparedPrompt{state_path.parent_path(), std::move(tokens), npu_tokens};
+                prepared = PreparedPrompt{state_path.parent_path(), std::move(tokens), npu_tokens, max_gpu_delta > 0, hit};
                 printf("TOKENS %zu %zu\n", prepared->tokens.size(), npu_tokens);
                 fflush(stdout);
                 continue;
             }
             if (mode == "ref") {
-                llama_memory_clear(llama_get_memory(gpu.get()), true);
+                cache.clear(ops);
                 export_reference(gpu.get(), tokens, batch, state);
                 printf("REFERENCE %zu\n", tokens.size());
                 fflush(stdout);
@@ -464,7 +593,12 @@ static int run_worker(const std::vector<std::string>& args) {
                 int output = 96;
                 require(bool(request >> output) && output > 0 && tokens.size() + static_cast<size_t>(output) <= 32768,
                         "prompt and output exceed the available context");
-                generate(gpu.get(), vocab, tokens, batch, output, mode == "split" ? state : "", npu_tokens);
+                int cache_flag = 0;
+                if (!(request >> cache_flag)) cache_flag = 0;
+                const bool use_cache = (cache_flag != 0) || prepared_cache;
+                if (use_cache) require(seq_max > 1, "prefix cache requires SEQ_MAX > 1");
+                generate(gpu.get(), vocab, cache, tokens, batch, output, mode == "split" ? state : "",
+                         npu_tokens, use_cache, prepared_hit);
             } else {
                 throw std::runtime_error("unrecognized worker command");
             }

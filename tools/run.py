@@ -106,10 +106,16 @@ class VulkanWorker:
         self.process.stdin.flush()
         return self.wait_for(prefix)
 
-    def generate(self, mode, prompt, output, state="-", start=None):
+    def reset(self):
+        self.process.stdin.write("reset\n")
+        self.process.stdin.flush()
+        self.wait_for("RESET")
+
+    def generate(self, mode, prompt, output, state="-", start=None, *, use_cache=False):
         if start is None:
             start = time.perf_counter()
-        metrics, answer, first = self.request(mode, prompt, state, "RESULT ", output)
+        extra = (output, 1) if use_cache else (output,)
+        metrics, answer, first = self.request(mode, prompt, state, "RESULT ", *extra)
         result = json.loads(metrics)
         if result["generated"] and first is None:
             raise RuntimeError("Vulkan worker must be rebuilt to report the first token")
@@ -127,6 +133,9 @@ def handoff(args, vulkan, flm, channel, prompt):
     transfer_mode = getattr(args, "transfer", "python")
     max_gpu_tail = getattr(args, "max_gpu_tail", 0)
     min_bridge_tokens = getattr(args, "min_bridge_tokens", 0)
+    prefix_cache = getattr(args, "prefix_cache", False)
+    max_gpu_delta = getattr(args, "max_gpu_delta", 512) if prefix_cache else 0
+    cache_kw = {"use_cache": True} if prefix_cache else {}
     request = Path(tempfile.mkdtemp(prefix="request-", dir=channel))
     timed_out = False
     try:
@@ -134,34 +143,43 @@ def handoff(args, vulkan, flm, channel, prompt):
             request / name for name in ("state.bin", "in-flight.tokens", "vulkan.bin")
         )
         start = time.perf_counter()
-        extra = (max_gpu_tail, min_bridge_tokens) if (transfer_mode != "python" or max_gpu_tail or min_bridge_tokens) else ()
+        if prefix_cache:
+            extra = (max_gpu_tail, min_bridge_tokens, max_gpu_delta)
+        elif transfer_mode != "python" or max_gpu_tail or min_bridge_tokens:
+            extra = (max_gpu_tail, min_bridge_tokens)
+        else:
+            extra = ()
         count, _, _ = vulkan.request("tokens", prompt, request / "request.tokens", "TOKENS ", *extra)
         total_tokens, npu_tokens = parse_tokens_reply(count)
         if npu_tokens == 0:
-            result = vulkan.generate("gpu", "-", args.max_tokens, start=start)
-            result.update(npu_prefill_tokens=0, prefill_s=0.0, snapshot_s=0.0,
-                          translate_s=0.0, snapshot_bytes=0, bypassed=True)
+            result = vulkan.generate("gpu", "-", args.max_tokens, start=start, **cache_kw)
+            result.update(npu_prefill_tokens=0, npu_cached_tokens=0, prefill_s=0.0,
+                          snapshot_s=0.0, translate_s=0.0, snapshot_bytes=0, bypassed=True)
             return result
         if transfer_mode == "direct":
             wait_for_file(flm, translated, args.timeout)
             meta = json.loads((request / "meta.json").read_text(encoding="utf-8"))
             if meta["npu_prefill_tokens"] != npu_tokens:
                 raise RuntimeError("Expected matching NPU prefix token count")
-            result = vulkan.generate("split", "-", args.max_tokens, translated, start)
+            result = vulkan.generate("split", "-", args.max_tokens, translated, start, **cache_kw)
             result.update(npu_prefill_tokens=npu_tokens,
+                          npu_cached_tokens=meta.get("npu_cached_tokens", 0),
                           prefill_s=meta["prefill_s"],
                           snapshot_s=meta["snapshot_s"],
                           translate_s=0.0,
                           snapshot_bytes=meta["checkpoint_bytes"])
             return result
         wait_for_file(flm, snapshot, args.timeout)
+        meta_path = request / "meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
         translate_start = time.perf_counter()
         tokens, prefill_s, snapshot_s = convert(snapshot, token_ids, translated, require_durations=True)
         translate_s = time.perf_counter() - translate_start
         if tokens != npu_tokens or (not extra and tokens != total_tokens - 1):
             raise RuntimeError("Expected matching NPU prefix token count")
-        result = vulkan.generate("split", "-", args.max_tokens, translated, start)
+        result = vulkan.generate("split", "-", args.max_tokens, translated, start, **cache_kw)
         result.update(npu_prefill_tokens=tokens,
+                      npu_cached_tokens=meta.get("npu_cached_tokens", 0),
                       prefill_s=prefill_s,
                       snapshot_s=snapshot_s,
                       translate_s=translate_s,
@@ -208,6 +226,12 @@ def parse_args():
     parser.add_argument("--batch", type=int, default=2048,
                         help="Vulkan n_batch. Used for pure-Vulkan prefill and aligned tail prefill.")
     parser.add_argument("--ubatch", type=int, default=2048, help="Vulkan n_ubatch.")
+    parser.add_argument("--prefix-cache", action="store_true",
+                        help="Keep multi-turn/multi-query prefix cache across sequential --prompt inputs.")
+    parser.add_argument("--max-gpu-delta", type=int, default=512,
+                        help="When --prefix-cache is enabled, let GPU handle cached deltas up to this many tokens.")
+    parser.add_argument("--cache-order", choices=("gpu-first", "split-first"), default="gpu-first",
+                        help="Session order for --prefix-cache --mode both benchmarks.")
     args = parser.parse_args()
     if args.max_tokens < 1 or args.max_tokens >= CONTEXT_LENGTH or args.timeout <= 0:
         parser.error("max-tokens or timeout is outside the supported range")
@@ -217,9 +241,29 @@ def parse_args():
         parser.error("max-gpu-tail must be between 0 and 512")
     if args.min_bridge_tokens < 0:
         parser.error("min-bridge-tokens must be non-negative")
+    if not 1 <= args.max_gpu_delta <= CONTEXT_LENGTH:
+        parser.error("max-gpu-delta must be between 1 and context length")
     if args.kv_type == "bf16" and args.transfer != "direct":
         parser.error("--kv-type bf16 requires --transfer direct")
     return args
+
+
+def emit_prompt_results(args, prompt, results, results_log):
+    for mode, result in results.items():
+        result["expected_hits"] = sum(marker in result["answer"] for marker in args.expect)
+    line = json.dumps({"prompt": prompt.name, **results}, ensure_ascii=False)
+    print(line, flush=True)
+    results_log.write(line + "\n")
+    results_log.flush()
+    # The pure-Vulkan run is the control. Timings from a control that
+    # could not answer the prompt say nothing about the handoff, so
+    # hold both runs to the same bar rather than only the bridged one.
+    for mode, result in results.items():
+        if args.expect and result["expected_hits"] != len(args.expect):
+            raise RuntimeError(
+                f"The {mode} run missed an expected answer for {prompt.name}"
+                + (" (the pure-Vulkan control is broken, so the comparison is void)"
+                   if mode == "gpu" else ""))
 
 
 def main():
@@ -244,6 +288,8 @@ def main():
             flm_log = cleanup.enter_context((args.log_dir / "fastflowlm.log").open("wb"))
             bridge_format = "flm2" if args.transfer == "python" else f"vulkan-{args.kv_type}"
             flm_env = {**env, "FLM_BRIDGE_DIRECTORY": str(channel), "FLM_BRIDGE_FORMAT": bridge_format}
+            if args.prefix_cache:
+                flm_env["FLM_BRIDGE_PREFIX_CACHE"] = "1"
             if args.flm_worker:
                 flm_env["LD_PRELOAD"] = str(args.flm_worker)
             flm = cleanup.enter_context(bridge_child(
@@ -257,36 +303,45 @@ def main():
             wait_for_file(flm, attached, args.timeout)
             if attached.read_text(encoding="utf-8") != "2":
                 raise RuntimeError("FastFlowLM bridge worker must be rebuilt to use the new protocol")
+        vulkan_cmd = [args.vulkan_worker, args.cpu_backend, args.vulkan_backend, args.gguf,
+                      str(args.batch), str(args.ubatch), args.kv_type]
+        if args.prefix_cache:
+            vulkan_cmd.append("4")
         gpu = cleanup.enter_context(child(
-            [args.vulkan_worker, args.cpu_backend, args.vulkan_backend, args.gguf,
-             str(args.batch), str(args.ubatch), args.kv_type],
+            vulkan_cmd,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=vk_log,
             encoding="utf-8", errors="replace", env=env))
         vulkan = VulkanWorker(gpu, args.timeout)
-        for i, prompt in enumerate(args.prompt):
-            if args.mode == "both":
-                modes = ("gpu", "split") if i % 2 == 0 else ("split", "gpu")
+        if not args.prefix_cache:
+            for i, prompt in enumerate(args.prompt):
+                modes = ("gpu", "split") if (args.mode == "both" and i % 2 == 0) else (
+                    ("split", "gpu") if args.mode == "both" else (args.mode,))
+                results = {}
+                for mode in modes:
+                    results[mode] = (handoff(args, vulkan, flm, channel, prompt) if mode == "split"
+                                     else vulkan.generate(mode, prompt, args.max_tokens))
+                emit_prompt_results(args, prompt, results, results_log)
+        elif args.mode == "both":
+            if args.cache_order == "split-first":
+                split_results = [handoff(args, vulkan, flm, channel, prompt)
+                                 for prompt in args.prompt]
+                vulkan.reset()
+                for prompt, split_res in zip(args.prompt, split_results):
+                    gpu_res = vulkan.generate("gpu", prompt, args.max_tokens, use_cache=True)
+                    emit_prompt_results(args, prompt, {"gpu": gpu_res, "split": split_res}, results_log)
             else:
-                modes = (args.mode,)
-            results = {}
-            for mode in modes:
+                gpu_results = [vulkan.generate("gpu", prompt, args.max_tokens, use_cache=True)
+                               for prompt in args.prompt]
+                vulkan.reset()
+                for prompt, gpu_res in zip(args.prompt, gpu_results):
+                    split_res = handoff(args, vulkan, flm, channel, prompt)
+                    emit_prompt_results(args, prompt, {"gpu": gpu_res, "split": split_res}, results_log)
+        else:
+            for prompt in args.prompt:
+                mode = args.mode
                 result = (handoff(args, vulkan, flm, channel, prompt) if mode == "split"
-                          else vulkan.generate(mode, prompt, args.max_tokens))
-                result["expected_hits"] = sum(marker in result["answer"] for marker in args.expect)
-                results[mode] = result
-            line = json.dumps({"prompt": prompt.name, **results}, ensure_ascii=False)
-            print(line, flush=True)
-            results_log.write(line + "\n")
-            results_log.flush()
-            # The pure-Vulkan run is the control. Timings from a control that
-            # could not answer the prompt say nothing about the handoff, so
-            # hold both runs to the same bar rather than only the bridged one.
-            for mode in modes:
-                if args.expect and results[mode]["expected_hits"] != len(args.expect):
-                    raise RuntimeError(
-                        f"The {mode} run missed an expected answer for {prompt.name}"
-                        + (" (the pure-Vulkan control is broken, so the comparison is void)"
-                           if mode == "gpu" else ""))
+                          else vulkan.generate(mode, prompt, args.max_tokens, use_cache=True))
+                emit_prompt_results(args, prompt, {mode: result}, results_log)
         gpu.stdin.write("quit\n")
         gpu.stdin.flush()
         gpu.wait(timeout=10)
