@@ -54,3 +54,25 @@ pytest
 - [Qwen3.5-9B 启用与 MoE 模型实测对比](docs/models-and-moe.md)
 - [Windows 移植与验证](docs/windows.md)
 - [Cherry Studio 接入说明](docs/cherry-studio.md)
+
+## 常驻进程与流式文本
+
+重新构建 Vulkan worker 后，可以复用上面命令的模型、后端和日志参数，移除 `--prompt` 和 `--expect`，加上 `--stdio --mode split`。进程启动一次，按顺序处理多个请求。客户端负责组织对话模板、管理进程和转换 SDK 事件。FastFlowLM 仍使用回环地址启动。
+
+标准输入输出使用 UTF-8 JSON Lines。收到 `{"ready":true}` 后发送一行，等待本次生成结束后再发送下一行。
+
+```json
+{"prompt":"你好","context":4096,"inputLimit":3900,"maxTokens":128}
+```
+
+`prompt` 可以是纯文本或上面说明的原生 ChatML。三个预算参数均为 1 到 32768 的整数。输入上限是 `inputLimit` 和 `context - 1` 的较小值。生成上限是 `maxTokens` 和剩余上下文的较小值。输入超限时进程发送 `{"error":"context_overflow"}` 并退出。
+
+每个 `delta` 包含完整的 UTF-8 文本，保留换行。最后一行给出实际输入和生成 token 数，`length` 表示是否用尽生成预算。示例输出如下。
+
+```json
+{"delta":"你好"}
+{"delta":"！\n"}
+{"input":14,"generated":3,"length":false}
+```
+
+关闭标准输入后，调度器在当前请求结束时释放两个 worker。中途取消时，宿主需要终止整个进程组并清理专用临时目录。若没有收到结束事件就遇到 EOF，客户端应将本次请求视为失败。

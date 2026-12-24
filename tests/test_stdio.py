@@ -1,0 +1,92 @@
+"""Exercise run.py over real pipes with stand-in hardware workers."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="stand-in workers use executable scripts")
+@pytest.mark.parametrize("overflow", [False, True])
+def test_stdio(tmp_path, overflow):
+    flm = tmp_path / "flm"
+    flm.write_text("""#!/usr/bin/env python3
+import os, time
+from pathlib import Path
+root = Path(os.environ["FLM_BRIDGE_DIRECTORY"])
+(root / "attached").write_text("2")
+while not (root / "quit").exists():
+    for tokens in root.glob("request-*/request.tokens"):
+        tokens.unlink()
+        tokens.with_name("meta.json").write_text(
+            '{"npu_prefill_tokens":7,"prefill_s":0,"snapshot_s":0,"checkpoint_bytes":1}')
+        tokens.with_name("vulkan.bin").touch()
+    time.sleep(.01)
+(root / "stopped").touch()
+""")
+    flm.chmod(0o755)
+    vulkan = tmp_path / "vulkan"
+    vulkan.write_text("""#!/usr/bin/env python3
+import os, sys, shlex, time
+from pathlib import Path
+assert os.environ["RYZEN_BRIDGE_STREAM"] == "1"
+print("READY pieces-v1", flush=True)
+for line in sys.stdin:
+    args = shlex.split(line)
+    if args[0] == "tokens":
+        prompt = Path(args[1]).read_text()
+        assert prompt.startswith("<|im_start|>user\\n")
+        assert "assistant\\n<think>" in prompt
+        assert int(args[-1]) in (5, 15)
+        if int(args[-1]) >= 8:
+            Path(args[2]).touch()
+            print("TOKENS 8 7", flush=True)
+        else:
+            print("TOKENS 8 0", flush=True)
+    else:
+        assert args[0] == "split" and int(args[3]) == 8
+        print("FIRST")
+        print("PIECE e4")
+        print("PIECE b8ad0a", flush=True)
+        for _ in range(500):
+            if Path("resume").exists():
+                break
+            time.sleep(.01)
+        else:
+            raise RuntimeError("client received no incremental output")
+        print("PIECE 41")
+        print('RESULT {"input":8,"generated":3}', flush=True)
+""")
+    vulkan.chmod(0o755)
+    command = [
+        sys.executable, ROOT / "tools/run.py", "--stdio", "--mode", "split",
+        "--flm", flm, "--vulkan-worker", vulkan, "--cpu-backend", flm,
+        "--vulkan-backend", vulkan, "--gguf", flm, "--npu-model", tmp_path,
+        "--work-root", tmp_path, "--log-dir", tmp_path / "logs", "--timeout", "8",
+    ]
+    request = {
+        "prompt": "<|im_start|>user\n你好<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        "context": 16, "inputLimit": 15, "maxTokens": 16,
+    }
+    with subprocess.Popen(command, cwd=tmp_path, text=True, encoding="utf-8",
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
+        assert json.loads(process.stdout.readline()) == {"ready": True}
+        for _ in range(2):
+            print(json.dumps(request, ensure_ascii=False), file=process.stdin, flush=True)
+            assert json.loads(process.stdout.readline()) == {"delta": "中\n"}
+            # The fake GPU cannot finish until the first complete Unicode chunk arrives.
+            (tmp_path / "resume").touch()
+            assert json.loads(process.stdout.readline()) == {"delta": "A"}
+            assert json.loads(process.stdout.readline()) == {"input": 8, "generated": 3, "length": False}
+            (tmp_path / "resume").unlink()
+        if overflow:
+            print(json.dumps({**request, "inputLimit": 5}), file=process.stdin, flush=True)
+            assert json.loads(process.stdout.readline()) == {"error": "context_overflow"}
+        process.stdin.close()
+        assert process.wait(timeout=12) == 0
+        assert not process.stdout.read()
+    assert not list(tmp_path.glob("ryzen-bridge-*"))
