@@ -361,7 +361,7 @@ class ProtocolTests(unittest.TestCase):
             fake_args = SimpleNamespace(
                 flm=dummy, npu_model=dummy, vulkan_worker=dummy,
                 cpu_backend=dummy, vulkan_backend=dummy, gguf=dummy,
-                flm_worker=None, prompt=[p1, p2], expect=["OK"],
+                flm_worker=None, stdio=False, prompt=[p1, p2], expect=["OK"],
                 log_dir=log_dir, work_root=root, max_tokens=8, timeout=1,
                 xclbin_folder="Qwen3.5-4B-NPU2", mode="both", transfer="direct",
                 kv_type="f16", max_gpu_tail=256, min_bridge_tokens=0,

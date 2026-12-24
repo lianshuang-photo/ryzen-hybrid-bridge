@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -28,6 +29,8 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+static const bool stream_pieces = std::getenv("RYZEN_BRIDGE_STREAM") != nullptr;
 
 using Clock = std::chrono::steady_clock;
 using Model = std::unique_ptr<llama_model, decltype(&llama_model_free)>;
@@ -306,7 +309,7 @@ static std::vector<llama_token> tokenize(const llama_vocab* vocab, const std::fi
     std::vector<llama_token> tokens(prompt.size() + 4);
     auto n = llama_tokenize(vocab, prompt.data(), static_cast<int32_t>(prompt.size()),
                             tokens.data(), static_cast<int32_t>(tokens.size()), !raw_chatml, true);
-    require(n > 2 && n < 32768, "invalid token count");
+    require(n > 2 && (stream_pieces || n < 32768), "invalid token count");
     tokens.resize(static_cast<size_t>(n));
     return tokens;
 }
@@ -455,6 +458,13 @@ static void generate(llama_context* gpu, const llama_vocab* vocab, GpuPrefixCach
         }
         char piece[512];
         int n = llama_token_to_piece(vocab, next, piece, sizeof(piece), 0, false);
+        if (stream_pieces && n > 0) {
+            // Tokens can split a UTF-8 code point or contain line breaks.
+            std::printf("PIECE ");
+            for (int j = 0; j < n; ++j) std::printf("%02x", static_cast<unsigned char>(piece[j]));
+            std::printf("\n");
+            std::fflush(stdout);
+        }
         if (n > 0) output.append(piece, static_cast<size_t>(n));
         ++count;
         if (i + 1 < max_output) {
@@ -508,7 +518,7 @@ static int run_worker(const std::vector<std::string>& args) {
         GpuPrefixCache cache(static_cast<size_t>(seq_max - 1));
         LlamaMemoryOps ops{llama_get_memory(gpu.get())};
         std::optional<PreparedPrompt> prepared;
-        std::cout << "READY" << std::endl;
+        std::cout << (stream_pieces ? "READY pieces-v1" : "READY") << std::endl;
         for (std::string line; std::getline(std::cin, line);) {
             std::istringstream request(line);
             std::string mode, prompt, state;
@@ -553,6 +563,16 @@ static int run_worker(const std::vector<std::string>& args) {
                         if (!(request >> max_gpu_delta)) max_gpu_delta = 0;
                     } else {
                         min_bridge_tokens = 0;
+                    }
+                }
+                if (stream_pieces) {
+                    size_t input_limit = 0;
+                    require(bool(request >> input_limit) && input_limit < 32768, "invalid input limit");
+                    if (tokens.size() > input_limit) {
+                        // No request file may reach FastFlowLM on overflow.
+                        printf("TOKENS %zu 0\n", tokens.size());
+                        fflush(stdout);
+                        continue;
                     }
                 }
                 if (max_gpu_delta > 0) require(seq_max > 1, "prefix cache requires SEQ_MAX > 1");
