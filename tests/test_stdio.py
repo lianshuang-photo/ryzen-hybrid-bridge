@@ -35,7 +35,7 @@ while not (root / "quit").exists():
 import os, sys, shlex, time
 from pathlib import Path
 assert os.environ["RYZEN_BRIDGE_STREAM"] == "1"
-print("READY pieces-v1", flush=True)
+print("READY pieces-v2", flush=True)
 for line in sys.stdin:
     args = shlex.split(line)
     if args[0] == "tokens":
@@ -53,6 +53,10 @@ for line in sys.stdin:
             print("TOKENS 8 0", flush=True)
     else:
         assert args[0] == ("gpu" if gpu else "split") and int(args[3]) == 8
+        if Path("resume-sampling").exists():
+            assert args[4:] == ["0", "0.7", "20", "0.9", "1.05", "0.2", "0.5"]
+        else:
+            assert len(args) == 4
         print("FIRST")
         print("PIECE e4")
         print("PIECE b8ad0a", flush=True)
@@ -85,8 +89,13 @@ for line in sys.stdin:
         assert json.loads(process.stdout.readline()) == {"ready": True}
         for include in (True, False):
             if include:
+                (tmp_path / "resume-sampling").touch()
+                request["sampling"] = dict(temperature=0.7, topK=20, topP=0.9, repeatPenalty=1.05,
+                                           frequencyPenalty=0.2, presencePenalty=0.5)
                 request["includeDecodeTps"] = True
             else:
+                (tmp_path / "resume-sampling").unlink()
+                request.pop("sampling")
                 request.pop("includeDecodeTps")
             print(json.dumps(request, ensure_ascii=False), file=process.stdin, flush=True)
             assert json.loads(process.stdout.readline()) == {"delta": "中\n"}
@@ -105,3 +114,12 @@ for line in sys.stdin:
         assert process.wait(timeout=12) == 0
         assert not process.stdout.read()
     assert not list(tmp_path.glob("ryzen-bridge-*"))
+
+
+@pytest.mark.parametrize("options", [{"topK": 1.5}, {"temperature": True}, {"topP": float("nan")},
+                                     {"repeatPenalty": 0}, {"frequencyPenalty": 3}, {"presencePenalty": -3}])
+def test_invalid_sampling(options):
+    from run import sampling_args
+
+    with pytest.raises(ValueError):
+        sampling_args(options)

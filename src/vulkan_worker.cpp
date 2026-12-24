@@ -349,12 +349,39 @@ struct LlamaMemoryOps {
 
 using GpuPrefixCache = ryzen_bridge_cache::PrefixCache<LlamaMemoryOps, llama_token>;
 
+using Sampler = std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)>;
+
+static Sampler make_sampler(std::istream& request, const llama_vocab* vocab) {
+    request >> std::ws;
+    if (request.eof()) return Sampler(llama_sampler_init_greedy(), llama_sampler_free);
+    float temperature, top_p, repeat, frequency, presence;
+    int top_k;
+    require(bool(request >> temperature >> top_k >> top_p >> repeat >> frequency >> presence) &&
+            temperature >= 0 && temperature <= 100 && top_k >= 0 && top_p >= 0 && top_p <= 1 &&
+            repeat >= 0.01f && repeat <= 100 && frequency >= -2 && frequency <= 2 &&
+            presence >= -2 && presence <= 2, "invalid sampling options");
+
+    Sampler chain(llama_sampler_chain_init(llama_sampler_chain_default_params()), llama_sampler_free);
+    auto add = [&](llama_sampler* stage) { llama_sampler_chain_add(chain.get(), stage); };
+    if (repeat != 1 || frequency != 0 || presence != 0) {
+        add(llama_sampler_init_penalties(llama_vocab_n_tokens(vocab), 64, repeat, frequency, presence));
+    }
+    if (temperature == 0) {
+        add(llama_sampler_init_greedy());
+    } else {
+        if (top_k > 0) add(llama_sampler_init_top_k(top_k));
+        if (top_p < 1) add(llama_sampler_init_top_p(top_p, 1));
+        add(llama_sampler_init_temp(temperature));
+        add(llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+    }
+    return chain;
+}
+
 static void generate(llama_context* gpu, const llama_vocab* vocab, GpuPrefixCache& cache,
                      std::vector<llama_token>& tokens, int batch, int max_output,
                      const std::string& state_file, size_t npu_tokens,
-                     bool use_cache, PrefixMatch precomputed_hit) {
+                     bool use_cache, PrefixMatch precomputed_hit, Sampler sampler) {
     const bool bridged = !state_file.empty();
-    std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> sampler(llama_sampler_init_greedy(), llama_sampler_free);
     const auto start = Clock::now();
     double import_s = 0.0;
     double cache_restore_s = 0.0;
@@ -518,7 +545,7 @@ static int run_worker(const std::vector<std::string>& args) {
         GpuPrefixCache cache(static_cast<size_t>(seq_max - 1));
         LlamaMemoryOps ops{llama_get_memory(gpu.get())};
         std::optional<PreparedPrompt> prepared;
-        std::cout << (stream_pieces ? "READY pieces-v1" : "READY") << std::endl;
+        std::cout << (stream_pieces ? "READY pieces-v2" : "READY") << std::endl;
         for (std::string line; std::getline(std::cin, line);) {
             std::istringstream request(line);
             std::string mode, prompt, state;
@@ -618,7 +645,7 @@ static int run_worker(const std::vector<std::string>& args) {
                 const bool use_cache = (cache_flag != 0) || prepared_cache;
                 if (use_cache) require(seq_max > 1, "prefix cache requires SEQ_MAX > 1");
                 generate(gpu.get(), vocab, cache, tokens, batch, output, mode == "split" ? state : "",
-                         npu_tokens, use_cache, prepared_hit);
+                         npu_tokens, use_cache, prepared_hit, make_sampler(request, vocab));
             } else {
                 throw std::runtime_error("unrecognized worker command");
             }

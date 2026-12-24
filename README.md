@@ -1,6 +1,6 @@
 # Ryzen Hybrid Bridge
 
-把 FastFlowLM 的 NPU 预填状态交给 QVAC 版 llama.cpp 的 Vulkan 后端。当前原型支持 Qwen3.5-4B 纯文本、贪心生成与 32K 上下文（默认单请求无状态，也支持通过 `--prefix-cache` 顺序复用多轮对话与长文追问前缀）。
+把 FastFlowLM 的 NPU 预填状态交给 QVAC 版 llama.cpp 的 Vulkan 后端。当前原型支持 Qwen3.5-4B 纯文本、可配置采样与 32K 上下文（默认单请求无状态，也支持通过 `--prefix-cache` 顺序复用多轮对话与长文追问前缀）。
 
 FastFlowLM 处理 512 对齐的输入前缀（默认把不超过 `--max-gpu-tail 256` 的尾部零头留给 GPU），在 C++ 侧多线程完成 KV 精度转换与卷积/GDN 状态重排，直接写出 QVAC `llama_state_seq` 检查点。Vulkan 通过只读 `mmap` 零拷贝导入状态并验证位置，批量补算剩余输入 token，再生成所有输出。
 
@@ -66,6 +66,8 @@ pytest
 ```json
 {"prompt":"你好","context":4096,"inputLimit":3900,"maxTokens":128}
 ```
+
+可选字段 `"sampling":{"temperature":0.7,"topK":40,"topP":0.9,"repeatPenalty":1.05,"frequencyPenalty":0,"presencePenalty":0}` 对两种模式均生效。省略时沿用贪心生成。采样器每次请求重建，仅惩罚最近 64 个已生成 token。温度默认 0（惩罚后贪心），范围 0–100。topK 默认 0（关闭），topP 默认 1，范围 0–1。重复惩罚默认 1，范围 0.01–100。频率和存在惩罚默认 0，范围 -2 到 2。请同步升级 Python 入口与 Vulkan worker。
 
 `prompt` 可以是纯文本或上面说明的原生 ChatML。三个预算参数均为 1 到 32768 的整数。输入上限是 `inputLimit` 和 `context - 1` 的较小值。生成上限是 `maxTokens` 和剩余上下文的较小值。输入超限时进程发送 `{"error":"context_overflow"}` 并退出。
 

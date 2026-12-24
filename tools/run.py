@@ -78,7 +78,7 @@ class VulkanWorker:
         self.output = queue.Queue()
         threading.Thread(target=self._read, daemon=True).start()
         version, _, _ = self.wait_for("READY")
-        if stream and version != " pieces-v1":
+        if stream and version != " pieces-v2":
             raise RuntimeError("Rebuild the Vulkan worker for stdio streaming")
 
     def _read(self):
@@ -126,10 +126,12 @@ class VulkanWorker:
         self.process.stdin.flush()
         self.wait_for("RESET")
 
-    def generate(self, mode, prompt, output, state="-", start=None, *, use_cache=False):
+    def generate(self, mode, prompt, output, state="-", start=None, *, use_cache=False, sampling=None):
         if start is None:
             start = time.perf_counter()
         extra = (output, 1) if use_cache else (output,)
+        if sampling is not None:
+            extra = (output, int(use_cache), *sampling)
         metrics, answer, first = self.request(mode, prompt, state, "RESULT ", *extra)
         result = json.loads(metrics)
         if result["generated"] and first is None:
@@ -151,6 +153,8 @@ def handoff(args, vulkan, flm, channel, prompt):
     prefix_cache = getattr(args, "prefix_cache", False)
     max_gpu_delta = getattr(args, "max_gpu_delta", 512) if prefix_cache else 0
     cache_kw = {"use_cache": True} if prefix_cache else {}
+    if getattr(args, "sampling", None) is not None:
+        cache_kw["sampling"] = args.sampling
     request = Path(tempfile.mkdtemp(prefix="request-", dir=channel))
     timed_out = False
     try:
@@ -302,11 +306,32 @@ def send_event(**event):
     print(json.dumps(event), flush=True)
 
 
+def sampling_args(options):
+    if options is None:
+        return None
+    if not isinstance(options, dict):
+        raise ValueError("Invalid sampling options")
+
+    def number(name, default, low, high):
+        value = options.get(name, default)
+        if type(value) not in (int, float) or not low <= value <= high:
+            raise ValueError(f"Invalid {name}")
+        return value
+
+    top_k = number("topK", 0, 0, 2147483647)
+    if type(top_k) is not int:
+        raise ValueError("Invalid topK")
+    return (number("temperature", 0, 0, 100), top_k, number("topP", 1, 0, 1),
+            number("repeatPenalty", 1, 0.01, 100), number("frequencyPenalty", 0, -2, 2),
+            number("presencePenalty", 0, -2, 2))
+
+
 def serve(args, vulkan, flm, channel):
     send_event(ready=True)
     prompt = channel / "chat.txt"
     for line in sys.stdin.buffer:
         request = json.loads(line)
+        args.sampling = sampling_args(request.get("sampling"))
         args.context = request["context"]
         args.input_limit = request["inputLimit"]
         args.max_tokens = request["maxTokens"]
