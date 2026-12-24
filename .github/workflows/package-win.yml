@@ -1,0 +1,42 @@
+name: Windows dispatcher v0.1.2
+on:
+  push:
+    branches: [build/v0.1.2-win32-x64]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pyinstaller numpy
+      - run: python -m PyInstaller --onefile --name bridge tools/run.py
+      - run: .\dist\bridge.exe --help
+      - name: Bundle dispatcher license files
+        shell: python
+        run: |
+          import importlib.metadata, pathlib, shutil, sys
+          p = pathlib.Path('dist')
+          shutil.copy(pathlib.Path(sys.base_prefix)/'LICENSE.txt', p/'LICENSE.python.txt')
+          for dep in ('numpy', 'pyinstaller'):
+              info = importlib.metadata.distribution(dep)
+              print(dep, info.version)
+              for f in info.files:
+                  if '.dist-info/licenses/' in str(f):
+                      dest = p/'notices'/dep/pathlib.Path(*f.parts[2:])
+                      dest.parent.mkdir(parents=True, exist_ok=True)
+                      shutil.copy(info.locate_file(f),dest)
+          shutil.make_archive('dispatcher', 'gztar', 'dist')
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dispatcher-windows
+          path: dispatcher.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
