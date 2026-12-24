@@ -83,14 +83,20 @@ for line in sys.stdin:
     with subprocess.Popen(command, cwd=tmp_path, text=True, encoding="utf-8",
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
         assert json.loads(process.stdout.readline()) == {"ready": True}
-        for _ in range(2):
+        for include in (True, False):
+            if include:
+                request["includeDecodeTps"] = True
+            else:
+                request.pop("includeDecodeTps")
             print(json.dumps(request, ensure_ascii=False), file=process.stdin, flush=True)
             assert json.loads(process.stdout.readline()) == {"delta": "中\n"}
             # The fake GPU cannot finish until the first complete Unicode chunk arrives.
             (tmp_path / "resume").touch()
             assert json.loads(process.stdout.readline()) == {"delta": "A"}
-            assert json.loads(process.stdout.readline()) == {"input": 8, "generated": 3, "length": False,
-                                                              "decode_tps": 42.125}
+            expected = {"input": 8, "generated": 3, "length": False}
+            if include:
+                expected["decode_tps"] = 42.125
+            assert json.loads(process.stdout.readline()) == expected
             (tmp_path / "resume").unlink()
         if overflow:
             print(json.dumps({**request, "inputLimit": 5}), file=process.stdin, flush=True)

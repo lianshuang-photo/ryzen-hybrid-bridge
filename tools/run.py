@@ -321,8 +321,11 @@ def serve(args, vulkan, flm, channel):
             return
         finally:
             prompt.unlink(missing_ok=True)
-        send_event(input=result["input"], generated=result["generated"],
-                   length=result["generated"] >= args.max_tokens, decode_tps=result["decode_tps"])
+        event = dict(input=result["input"], generated=result["generated"],
+                     length=result["generated"] >= args.max_tokens)
+        if request.get("includeDecodeTps") is True:
+            event["decode_tps"] = result["decode_tps"]
+        send_event(**event)
 
 
 def main():
