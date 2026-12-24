@@ -57,7 +57,9 @@ pytest
 
 ## 常驻进程与流式文本
 
-重新构建 Vulkan worker 后，可以复用上面命令的模型、后端和日志参数，移除 `--prompt` 和 `--expect`，加上 `--stdio --mode split`。进程启动一次，按顺序处理多个请求。客户端负责组织对话模板、管理进程和转换 SDK 事件。FastFlowLM 仍使用回环地址启动。
+重新构建 Vulkan worker 后，可以复用上面命令的模型、后端和日志参数，移除 `--prompt` 和 `--expect`，加上 `--stdio --mode split`。进程启动一次，按顺序处理多个请求。客户端负责组织对话模板、管理进程和转换 SDK 事件。混合模式下 FastFlowLM 仍使用回环地址启动。
+
+仅使用 Vulkan 时，改用 `--stdio --mode gpu`，省略 `--flm`、`--flm-worker` 和 `--npu-model`。此模式只加载 GGUF，不启动 FastFlowLM，无需 NPU 权重。两种模式共用下方的请求和响应格式。
 
 标准输入输出使用 UTF-8 JSON Lines。收到 `{"ready":true}` 后发送一行，等待本次生成结束后再发送下一行。
 
