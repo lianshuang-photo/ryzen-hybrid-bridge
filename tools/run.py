@@ -1,5 +1,6 @@
 """Run the FastFlowLM-to-Vulkan bridge and a matching pure-Vulkan baseline."""
 import argparse
+import codecs
 from contextlib import contextmanager, ExitStack
 import json
 import os
@@ -8,6 +9,7 @@ import queue
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -69,12 +71,15 @@ def bridge_child(command, channel, **options):
 
 
 class VulkanWorker:
-    def __init__(self, process, timeout):
+    def __init__(self, process, timeout, stream=False):
+        self.stream = stream
         self.process = process
         self.timeout = timeout
         self.output = queue.Queue()
         threading.Thread(target=self._read, daemon=True).start()
-        self.wait_for("READY")
+        version, _, _ = self.wait_for("READY")
+        if stream and version != " pieces-v1":
+            raise RuntimeError("Rebuild the Vulkan worker for stdio streaming")
 
     def _read(self):
         for line in self.process.stdout:
@@ -82,6 +87,7 @@ class VulkanWorker:
         self.output.put((None, None))
 
     def wait_for(self, prefix):
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
         answer = ""
         first = None
         deadline = time.monotonic() + self.timeout
@@ -92,11 +98,20 @@ class VulkanWorker:
                 raise TimeoutError(f"Timed out waiting for Vulkan {prefix}") from error
             if line is None:
                 raise RuntimeError(f"Vulkan worker exited while waiting for {prefix}")
+            if self.stream and line.startswith("PIECE "):
+                deadline = time.monotonic() + self.timeout
+                delta = decoder.decode(bytes.fromhex(line[6:]))
+                if delta:
+                    send_event(delta=delta)
             if line == "FIRST":
                 first = received
             if line.startswith("ANSWER "):
                 answer = line[7:]
             if line.startswith(prefix):
+                if self.stream:
+                    tail = decoder.decode(b"", final=True)
+                    if tail:
+                        send_event(delta=tail)
                 return line[len(prefix):], answer, first
 
     def request(self, action, prompt, state, prefix, *extra):
@@ -143,7 +158,11 @@ def handoff(args, vulkan, flm, channel, prompt):
             request / name for name in ("state.bin", "in-flight.tokens", "vulkan.bin")
         )
         start = time.perf_counter()
-        if prefix_cache:
+        stdio = getattr(args, "stdio", False)
+        if stdio:
+            extra = (max_gpu_tail, min_bridge_tokens, max_gpu_delta,
+                     min(args.input_limit, args.context - 1))
+        elif prefix_cache:
             extra = (max_gpu_tail, min_bridge_tokens, max_gpu_delta)
         elif transfer_mode != "python" or max_gpu_tail or min_bridge_tokens:
             extra = (max_gpu_tail, min_bridge_tokens)
@@ -151,6 +170,10 @@ def handoff(args, vulkan, flm, channel, prompt):
             extra = ()
         count, _, _ = vulkan.request("tokens", prompt, request / "request.tokens", "TOKENS ", *extra)
         total_tokens, npu_tokens = parse_tokens_reply(count)
+        if stdio:
+            if total_tokens > args.input_limit or total_tokens >= args.context:
+                raise OverflowError("context_overflow")
+            args.max_tokens = min(args.max_tokens, args.context - total_tokens)
         if npu_tokens == 0:
             result = vulkan.generate("gpu", "-", args.max_tokens, start=start, **cache_kw)
             result.update(npu_prefill_tokens=0, npu_cached_tokens=0, prefill_s=0.0,
@@ -207,8 +230,10 @@ def parse_args():
         parser.add_argument("--" + flag, required=True, type=lambda value: Path(value).resolve(strict=True))
     parser.add_argument("--flm-worker", type=lambda value: Path(value).resolve(strict=True),
                         help="Linux preload module. Omit with an embedded FastFlowLM build.")
-    parser.add_argument("--prompt", type=lambda value: Path(value).resolve(strict=True),
-                        action="append", required=True)
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--stdio", action="store_true")
+    inputs.add_argument("--prompt", type=lambda value: Path(value).resolve(strict=True),
+                        action="append")
     parser.add_argument("--expect", action="append", default=[])
     parser.add_argument("--log-dir", type=Path, required=True)
     parser.add_argument("--work-root", type=Path, default=Path(tempfile.gettempdir()))
@@ -233,6 +258,8 @@ def parse_args():
     parser.add_argument("--cache-order", choices=("gpu-first", "split-first"), default="gpu-first",
                         help="Session order for --prefix-cache --mode both benchmarks.")
     args = parser.parse_args()
+    if args.stdio and args.mode != "split":
+        parser.error("--stdio requires --mode split")
     if args.max_tokens < 1 or args.max_tokens >= CONTEXT_LENGTH or args.timeout <= 0:
         parser.error("max-tokens or timeout is outside the supported range")
     if not 1 <= args.ubatch <= args.batch <= CONTEXT_LENGTH:
@@ -266,11 +293,39 @@ def emit_prompt_results(args, prompt, results, results_log):
                    if mode == "gpu" else ""))
 
 
+def send_event(**event):
+    print(json.dumps(event), flush=True)
+
+
+def serve(args, vulkan, flm, channel):
+    send_event(ready=True)
+    prompt = channel / "chat.txt"
+    for line in sys.stdin.buffer:
+        request = json.loads(line)
+        args.context = request["context"]
+        args.input_limit = request["inputLimit"]
+        args.max_tokens = request["maxTokens"]
+        limits = (args.context, args.input_limit, args.max_tokens)
+        if not all(type(n) is int and 1 <= n <= CONTEXT_LENGTH for n in limits):
+            raise ValueError("Invalid token budget")
+        prompt.write_bytes(request["prompt"].encode("utf-8"))
+        try:
+            result = handoff(args, vulkan, flm, channel, prompt)
+        except OverflowError:
+            send_event(error="context_overflow")
+            return
+        finally:
+            prompt.unlink(missing_ok=True)
+        send_event(input=result["input"], generated=result["generated"],
+                   length=result["generated"] >= args.max_tokens)
+
+
 def main():
     args = parse_args()
     args.log_dir.mkdir(parents=True, exist_ok=False)
     env = os.environ.copy()
     env.pop("LD_PRELOAD", None)
+    env.pop("RYZEN_BRIDGE_STREAM", None)
     port = loopback_port()
     with ExitStack() as cleanup:
         channel = Path(cleanup.enter_context(tempfile.TemporaryDirectory(
@@ -307,11 +362,15 @@ def main():
                       str(args.batch), str(args.ubatch), args.kv_type]
         if args.prefix_cache:
             vulkan_cmd.append("4")
+        if args.stdio:
+            env["RYZEN_BRIDGE_STREAM"] = "1"
         gpu = cleanup.enter_context(child(
             vulkan_cmd,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=vk_log,
             encoding="utf-8", errors="replace", env=env))
-        vulkan = VulkanWorker(gpu, args.timeout)
+        vulkan = VulkanWorker(gpu, args.timeout, args.stdio)
+        if args.stdio:
+            return serve(args, vulkan, flm, channel)
         if not args.prefix_cache:
             for i, prompt in enumerate(args.prompt):
                 modes = ("gpu", "split") if (args.mode == "both" and i % 2 == 0) else (
