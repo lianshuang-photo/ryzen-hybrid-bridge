@@ -69,12 +69,12 @@ pytest
 
 `prompt` 可以是纯文本或上面说明的原生 ChatML。三个预算参数均为 1 到 32768 的整数。输入上限是 `inputLimit` 和 `context - 1` 的较小值。生成上限是 `maxTokens` 和剩余上下文的较小值。输入超限时进程发送 `{"error":"context_overflow"}` 并退出。
 
-每个 `delta` 包含完整的 UTF-8 文本，保留换行。最后一行给出实际输入和生成 token 数，`length` 表示是否用尽生成预算。示例输出如下。
+每个 `delta` 包含完整的 UTF-8 文本，保留换行。最后一行给出实际输入和生成 token 数，`length` 表示是否用尽生成预算。`decode_tps` 直接取自 Vulkan worker，按首个到最后一个生成 token 之间的间隔计算，未计入预填和传输耗时。无法测量时返回 0。示例输出如下。
 
 ```json
 {"delta":"你好"}
 {"delta":"！\n"}
-{"input":14,"generated":3,"length":false}
+{"input":14,"generated":3,"length":false,"decode_tps":42.125}
 ```
 
 关闭标准输入后，调度器在当前请求结束时释放两个 worker。中途取消时，宿主需要终止整个进程组并清理专用临时目录。若没有收到结束事件就遇到 EOF，客户端应将本次请求视为失败。

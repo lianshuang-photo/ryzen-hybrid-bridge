@@ -63,7 +63,7 @@ for line in sys.stdin:
         else:
             raise RuntimeError("client received no incremental output")
         print("PIECE 41")
-        print('RESULT {"input":8,"generated":3}', flush=True)
+        print('RESULT {"input":8,"generated":3,"decode_tps":42.125}', flush=True)
 """)
     vulkan.chmod(0o755)
     command = [
@@ -89,7 +89,8 @@ for line in sys.stdin:
             # The fake GPU cannot finish until the first complete Unicode chunk arrives.
             (tmp_path / "resume").touch()
             assert json.loads(process.stdout.readline()) == {"delta": "A"}
-            assert json.loads(process.stdout.readline()) == {"input": 8, "generated": 3, "length": False}
+            assert json.loads(process.stdout.readline()) == {"input": 8, "generated": 3, "length": False,
+                                                              "decode_tps": 42.125}
             (tmp_path / "resume").unlink()
         if overflow:
             print(json.dumps({**request, "inputLimit": 5}), file=process.stdin, flush=True)
