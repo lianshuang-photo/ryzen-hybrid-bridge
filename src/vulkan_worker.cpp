@@ -1,6 +1,7 @@
 #include "llama.h"
 #include "ggml-backend.h"
 #include "prefix_cache.hpp"
+#include "generation_limits.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -351,16 +352,19 @@ using GpuPrefixCache = ryzen_bridge_cache::PrefixCache<LlamaMemoryOps, llama_tok
 
 using Sampler = std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)>;
 
-static Sampler make_sampler(std::istream& request, const llama_vocab* vocab) {
+static Sampler make_sampler(std::istream& request, const llama_vocab* vocab, ryzen_bridge::GenerationLimits& limits) {
     request >> std::ws;
     if (request.eof()) return Sampler(llama_sampler_init_greedy(), llama_sampler_free);
-    float temperature, top_p, repeat, frequency, presence;
+    float temperature, top_p, repeat, frequency, presence, min_p;
+    uint32_t seed;
     int top_k;
-    require(bool(request >> temperature >> top_k >> top_p >> repeat >> frequency >> presence) &&
+    require(bool(request >> temperature >> top_k >> top_p >> repeat >> frequency >> presence >> min_p >> seed) &&
+            min_p >= 0 && min_p <= 1 &&
             temperature >= 0 && temperature <= 100 && top_k >= 0 && top_p >= 0 && top_p <= 1 &&
             repeat >= 0.01f && repeat <= 100 && frequency >= -2 && frequency <= 2 &&
             presence >= -2 && presence <= 2, "invalid sampling options");
 
+    limits.read(request);
     Sampler chain(llama_sampler_chain_init(llama_sampler_chain_default_params()), llama_sampler_free);
     auto add = [&](llama_sampler* stage) { llama_sampler_chain_add(chain.get(), stage); };
     if (repeat != 1 || frequency != 0 || presence != 0) {
@@ -371,8 +375,9 @@ static Sampler make_sampler(std::istream& request, const llama_vocab* vocab) {
     } else {
         if (top_k > 0) add(llama_sampler_init_top_k(top_k));
         if (top_p < 1) add(llama_sampler_init_top_p(top_p, 1));
+        if (min_p > 0) add(llama_sampler_init_min_p(min_p, 1));
         add(llama_sampler_init_temp(temperature));
-        add(llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+        add(llama_sampler_init_dist(seed));
     }
     return chain;
 }
@@ -380,7 +385,9 @@ static Sampler make_sampler(std::istream& request, const llama_vocab* vocab) {
 static void generate(llama_context* gpu, const llama_vocab* vocab, GpuPrefixCache& cache,
                      std::vector<llama_token>& tokens, int batch, int max_output,
                      const std::string& state_file, size_t npu_tokens,
-                     bool use_cache, PrefixMatch precomputed_hit, Sampler sampler) {
+                     bool use_cache, PrefixMatch precomputed_hit, std::istream& request) {
+    ryzen_bridge::GenerationLimits limits;
+    auto sampler = make_sampler(request, vocab, limits);
     const bool bridged = !state_file.empty();
     const auto start = Clock::now();
     double import_s = 0.0;
@@ -473,8 +480,33 @@ static void generate(llama_context* gpu, const llama_vocab* vocab, GpuPrefixCach
     int count = 0;
     int first_id = -1;
     std::string output;
+    auto emit = [&](const std::string& text) {
+        output += text;
+        if (stream_pieces && !text.empty()) {
+            std::printf("PIECE ");
+            for (unsigned char c : text) std::printf("%02x", c);
+            std::printf("\n");
+            std::fflush(stdout);
+        }
+    };
+    bool loop = false;
+    std::vector<llama_token> closing(32);
+    size_t forced = 0;
+    if (limits.thinking) {
+        const std::string suffix = "</think>\n\n";
+        int n = llama_tokenize(vocab, suffix.data(), static_cast<int>(suffix.size()), closing.data(), static_cast<int>(closing.size()), false, true);
+        require(n > 0, "cannot tokenize thinking delimiter");
+        closing.resize(n);
+        limits.thinking = std::min(limits.thinking, std::max(1, max_output / 2));
+    }
     for (int i = 0; i < max_output; ++i) {
-        auto next = llama_sampler_sample(sampler.get(), gpu, -1);
+        llama_token next;
+        if (limits.thinking && i >= limits.thinking && forced < closing.size()) {
+            next = closing[forced++];
+            llama_sampler_accept(sampler.get(), next);
+        } else {
+            next = llama_sampler_sample(sampler.get(), gpu, -1);
+        }
         if (llama_vocab_is_eog(vocab, next)) break;
         last = seconds(start);
         if (i == 0) {
@@ -485,27 +517,30 @@ static void generate(llama_context* gpu, const llama_vocab* vocab, GpuPrefixCach
         }
         char piece[512];
         int n = llama_token_to_piece(vocab, next, piece, sizeof(piece), 0, false);
-        if (stream_pieces && n > 0) {
-            // Tokens can split a UTF-8 code point or contain line breaks.
-            std::printf("PIECE ");
-            for (int j = 0; j < n; ++j) std::printf("%02x", static_cast<unsigned char>(piece[j]));
-            std::printf("\n");
-            std::fflush(stdout);
-        }
-        if (n > 0) output.append(piece, static_cast<size_t>(n));
+        const size_t previous = output.size();
+        if (n > 0) emit(limits.push(std::string(piece, n)));
         ++count;
+        if (limits.stopped) break;
+        const bool closed = limits.thinking && (forced ? forced == closing.size() :
+            output.find("</think>", previous > 7 ? previous - 7 : 0) != std::string::npos);
+        if (!limits.advance(next, count, forced != 0, closed)) {
+            loop = true;
+            break;
+        }
+        if (closed) forced = 0;
         if (i + 1 < max_output) {
             evaluate(gpu, &next, 1, 1);
             if (use_cache) cache.record_seq0_eval(&next, 1);
         }
     }
 
+    emit(limits.pending);
     const double tps = last > first ? (count - 1) / (last - first) : 0;
     for (char& c : output) if (c == '\n' || c == '\r') c = ' ';
     printf("ANSWER %s\nRESULT {\"mode\":\"%s\",\"input\":%zu,\"gpu_prefill_tokens\":%zu,\"gpu_cached_tokens\":%zu,"
-           "\"generated\":%d,\"prefix_import_s\":%.6f,\"cache_restore_s\":%.6f,\"decode_tps\":%.6f,\"first_id\":%d}\n",
+           "\"generated\":%d,\"loop\":%s,\"stopped\":%s,\"prefix_import_s\":%.6f,\"cache_restore_s\":%.6f,\"decode_tps\":%.6f,\"first_id\":%d}\n",
            output.c_str(), bridged ? "split" : "gpu", tokens.size(), gpu_prefill, gpu_cached,
-           count, import_s, cache_restore_s, tps, first_id);
+           count, loop ? "true" : "false", limits.stopped ? "true" : "false", import_s, cache_restore_s, tps, first_id);
     fflush(stdout);
 }
 
@@ -645,7 +680,7 @@ static int run_worker(const std::vector<std::string>& args) {
                 const bool use_cache = (cache_flag != 0) || prepared_cache;
                 if (use_cache) require(seq_max > 1, "prefix cache requires SEQ_MAX > 1");
                 generate(gpu.get(), vocab, cache, tokens, batch, output, mode == "split" ? state : "",
-                         npu_tokens, use_cache, prepared_hit, make_sampler(request, vocab));
+                         npu_tokens, use_cache, prepared_hit, request);
             } else {
                 throw std::runtime_error("unrecognized worker command");
             }

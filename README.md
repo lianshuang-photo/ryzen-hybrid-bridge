@@ -69,6 +69,13 @@ pytest
 
 可选字段 `"sampling":{"temperature":0.7,"topK":40,"topP":0.9,"repeatPenalty":1.05,"frequencyPenalty":0,"presencePenalty":0}` 对两种模式均生效。省略时沿用贪心生成。采样器每次请求重建，仅惩罚最近 64 个已生成 token。温度默认 0（惩罚后贪心），范围 0–100。topK 默认 0（关闭），topP 默认 1，范围 0–1。重复惩罚默认 1，范围 0.01–100。频率和存在惩罚默认 0，范围 -2 到 2。请同步升级 Python 入口与 Vulkan worker。
 
+`sampling.minP` 范围 0–1，默认 0。可用 `sampling.seed` 固定采样种子（无符号 32 位整数，4294967295 表示随机种子）。以下请求字段均为可选，默认关闭。
+
+- `stopSequences` 最多 32 个非空字符串，单条不超过 1024 字节。命中后终止生成，不输出停止串。
+- `thinkingBudget` 仅在提示词已打开思考段时传入。正整数上限为 32768，实际最多使用剩余生成预算的一半，达到限制后写入 `</think>` 和换行，计入生成预算。
+- `detectLoops` 检测周期不超过 128 token、至少 6 次且覆盖至少 96 token 的完全重复。思考段重复时提前结束思考，正文重复时以 `length: true` 结束。需要输出大量重复内容时可关闭。
+- `stopAfterToolCalls` 在工具调用结束后连续输出 8 个空白字符时停止。保留常规换行分隔的并行调用和非空白后缀，由客户端验证完整调用。
+
 `prompt` 可以是纯文本或上面说明的原生 ChatML。三个预算参数均为 1 到 32768 的整数。输入上限是 `inputLimit` 和 `context - 1` 的较小值。生成上限是 `maxTokens` 和剩余上下文的较小值。输入超限时进程发送 `{"error":"context_overflow"}` 并退出。
 
 每个 `delta` 包含完整的 UTF-8 文本，保留换行。最后一行给出实际输入和生成 token 数，`length` 表示是否用尽生成预算。请求中设置 `"includeDecodeTps": true` 时，最后一行还会包含 `decode_tps`。该值直接取自 Vulkan worker，按首个到最后一个生成 token 之间的间隔计算，未计入预填和传输耗时。无法测量时返回 0。示例输出如下。

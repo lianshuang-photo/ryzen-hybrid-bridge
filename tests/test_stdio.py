@@ -54,7 +54,7 @@ for line in sys.stdin:
     else:
         assert args[0] == ("gpu" if gpu else "split") and int(args[3]) == 8
         if Path("resume-sampling").exists():
-            assert args[4:] == ["0", "0.7", "20", "0.9", "1.05", "0.2", "0.5"]
+            assert args[4:] == ["0", "0.7", "20", "0.9", "1.05", "0.2", "0.5", "0.05", "42", "4", "1", "1", "1", "e4b8ad0a"]
         else:
             assert len(args) == 4
         print("FIRST")
@@ -91,11 +91,13 @@ for line in sys.stdin:
             if include:
                 (tmp_path / "resume-sampling").touch()
                 request["sampling"] = dict(temperature=0.7, topK=20, topP=0.9, repeatPenalty=1.05,
-                                           frequencyPenalty=0.2, presencePenalty=0.5)
+                                           frequencyPenalty=0.2, presencePenalty=0.5, minP=0.05, seed=42)
+                request.update(thinkingBudget=4, detectLoops=True, stopAfterToolCalls=True, stopSequences=["中\n"])
                 request["includeDecodeTps"] = True
             else:
                 (tmp_path / "resume-sampling").unlink()
-                request.pop("sampling")
+                for key in ("sampling", "thinkingBudget", "detectLoops", "stopAfterToolCalls", "stopSequences"):
+                    request.pop(key)
                 request.pop("includeDecodeTps")
             print(json.dumps(request, ensure_ascii=False), file=process.stdin, flush=True)
             assert json.loads(process.stdout.readline()) == {"delta": "中\n"}
@@ -123,3 +125,14 @@ def test_invalid_sampling(options):
 
     with pytest.raises(ValueError):
         sampling_args(options)
+
+
+@pytest.mark.parametrize("options", [
+    {"sampling": {"minP": 1.1}}, {"sampling": {"seed": -1}}, {"stopSequences": [""]},
+    {"detectLoops": 1}, {"thinkingBudget": -1}, {"stopAfterToolCalls": "false"},
+])
+def test_invalid_limits(options):
+    from run import generation_args
+
+    with pytest.raises(ValueError):
+        generation_args(options)
