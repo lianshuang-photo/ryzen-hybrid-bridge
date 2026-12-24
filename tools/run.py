@@ -160,7 +160,9 @@ def handoff(args, vulkan, flm, channel, prompt):
         start = time.perf_counter()
         stdio = getattr(args, "stdio", False)
         if stdio:
-            extra = (max_gpu_tail, min_bridge_tokens, max_gpu_delta,
+            # Valid prompts are shorter than context. Keep their prepared tokens on the GPU.
+            threshold = args.context if args.mode == "gpu" else min_bridge_tokens
+            extra = (max_gpu_tail, threshold, max_gpu_delta,
                      min(args.input_limit, args.context - 1))
         elif prefix_cache:
             extra = (max_gpu_tail, min_bridge_tokens, max_gpu_delta)
@@ -225,8 +227,9 @@ def jsonable(value):
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
-    for flag in ("flm", "npu-model", "vulkan-worker", "cpu-backend",
-                 "vulkan-backend", "gguf"):
+    for flag in ("flm", "npu-model"):
+        parser.add_argument("--" + flag, type=lambda value: Path(value).resolve(strict=True))
+    for flag in ("vulkan-worker", "cpu-backend", "vulkan-backend", "gguf"):
         parser.add_argument("--" + flag, required=True, type=lambda value: Path(value).resolve(strict=True))
     parser.add_argument("--flm-worker", type=lambda value: Path(value).resolve(strict=True),
                         help="Linux preload module. Omit with an embedded FastFlowLM build.")
@@ -258,8 +261,10 @@ def parse_args():
     parser.add_argument("--cache-order", choices=("gpu-first", "split-first"), default="gpu-first",
                         help="Session order for --prefix-cache --mode both benchmarks.")
     args = parser.parse_args()
-    if args.stdio and args.mode != "split":
-        parser.error("--stdio requires --mode split")
+    if args.stdio and args.mode == "both":
+        parser.error("--stdio requires --mode split or gpu")
+    if args.mode != "gpu" and (not args.flm or not args.npu_model):
+        parser.error("--flm and --npu-model are required for split or both")
     if args.max_tokens < 1 or args.max_tokens >= CONTEXT_LENGTH or args.timeout <= 0:
         parser.error("max-tokens or timeout is outside the supported range")
     if not 1 <= args.ubatch <= args.batch <= CONTEXT_LENGTH:
@@ -326,7 +331,6 @@ def main():
     env = os.environ.copy()
     env.pop("LD_PRELOAD", None)
     env.pop("RYZEN_BRIDGE_STREAM", None)
-    port = loopback_port()
     with ExitStack() as cleanup:
         channel = Path(cleanup.enter_context(tempfile.TemporaryDirectory(
             prefix="ryzen-bridge-", dir=args.work_root)))
@@ -340,6 +344,7 @@ def main():
                                      ensure_ascii=False) + "\n")
         flm = None
         if args.mode != "gpu":
+            port = loopback_port()
             flm_log = cleanup.enter_context((args.log_dir / "fastflowlm.log").open("wb"))
             bridge_format = "flm2" if args.transfer == "python" else f"vulkan-{args.kv_type}"
             flm_env = {**env, "FLM_BRIDGE_DIRECTORY": str(channel), "FLM_BRIDGE_FORMAT": bridge_format}

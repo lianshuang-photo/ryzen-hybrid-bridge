@@ -12,7 +12,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 @pytest.mark.skipif(os.name != "posix", reason="stand-in workers use executable scripts")
 @pytest.mark.parametrize("overflow", [False, True])
-def test_stdio(tmp_path, overflow):
+@pytest.mark.parametrize("mode", ["split", "gpu"])
+def test_stdio(tmp_path, overflow, mode):
     flm = tmp_path / "flm"
     flm.write_text("""#!/usr/bin/env python3
 import os, time
@@ -42,13 +43,16 @@ for line in sys.stdin:
         assert prompt.startswith("<|im_start|>user\\n")
         assert "assistant\\n<think>" in prompt
         assert int(args[-1]) in (5, 15)
-        if int(args[-1]) >= 8:
+        gpu = Path("gpu-only").exists()
+        if gpu:
+            assert int(args[4]) >= 16
+        if not gpu and int(args[-1]) >= 8:
             Path(args[2]).touch()
             print("TOKENS 8 7", flush=True)
         else:
             print("TOKENS 8 0", flush=True)
     else:
-        assert args[0] == "split" and int(args[3]) == 8
+        assert args[0] == ("gpu" if gpu else "split") and int(args[3]) == 8
         print("FIRST")
         print("PIECE e4")
         print("PIECE b8ad0a", flush=True)
@@ -63,11 +67,15 @@ for line in sys.stdin:
 """)
     vulkan.chmod(0o755)
     command = [
-        sys.executable, ROOT / "tools/run.py", "--stdio", "--mode", "split",
-        "--flm", flm, "--vulkan-worker", vulkan, "--cpu-backend", flm,
-        "--vulkan-backend", vulkan, "--gguf", flm, "--npu-model", tmp_path,
+        sys.executable, ROOT / "tools/run.py", "--stdio", "--mode", mode,
+        "--vulkan-worker", vulkan, "--cpu-backend", flm,
+        "--vulkan-backend", vulkan, "--gguf", flm,
         "--work-root", tmp_path, "--log-dir", tmp_path / "logs", "--timeout", "8",
     ]
+    if mode == "split":
+        command.extend(["--flm", flm, "--npu-model", tmp_path])
+    else:
+        (tmp_path / "gpu-only").touch()
     request = {
         "prompt": "<|im_start|>user\n你好<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
         "context": 16, "inputLimit": 15, "maxTokens": 16,
