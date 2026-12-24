@@ -37,7 +37,7 @@ vk=next(Path('vk').rglob('llama.dll')).parent
 print('AMD',list(amd.iterdir()),flush=True)
 for f in amd.iterdir():
     if f.is_file() and f.suffix.lower() in ['.json','.txt','.dll','.md']: shutil.copy(f,p)
-for folder in ('lib','bin','share'):
+for folder in ('bin','share'):
     if (amd/folder).exists(): shutil.copytree(amd/folder,p/folder)
 folder=Path('xclbins/Qwen3.5-4B-NPU2')
 shutil.copytree(amd/folder,p/folder)
@@ -62,12 +62,34 @@ run('lld-link','/lib','/machine:x64','/def:flm/.github/windows-deps/xrt_coreutil
 s=Path('src/flm_worker.cpp').read_text(encoding='utf-8')
 before='reinterpret_cast<const hybrid_engine_state*>(dst->state.get())'
 assert s.count(before)==1
+# clang-cl does not link the GNU compiler-rt CPU detection globals.
+i=s.index('        __builtin_cpu_init();')
+j=s.index('    }();', i)
+s=s[:i]+'''        int regs[4];
+        __cpuid(regs, 1);
+        const unsigned mask = (1u << 27) | (1u << 28) | (1u << 29);
+        if ((regs[2] & mask) != mask || (_xgetbv(0) & 0xe6) != 0xe6) return false;
+        __cpuidex(regs, 7, 0);
+        const unsigned avx512 = (1u << 16) | (1u << 30) | (1u << 31);
+        return (regs[1] & avx512) == avx512;
+''' + s[j:]
+s='#include <intrin.h>\n'+s
 Path('packaging/flm_worker.cpp').write_text(s.replace(before,'reinterpret_cast<const hybrid_engine_state*>(reinterpret_cast<const unsigned char*>(dst->state.get()) + sizeof(void*))'),encoding='utf-8')
 cl=['clang-cl','/nologo','-fuse-ld=lld','/utf-8','/O2','/MD','/EHsc','/Zc:__cplusplus']
 run(*cl,'/std:c++20','/D__WINDOWS__','/DDISABLE_ABI_CHECK=1','/DUSEAVX2=1','/DUSEAVX512=1','/arch:AVX512','/Iflm/src/include','/I'+str(xrtinc),'/Fe:package/flm.exe','packaging/flm_windows.cpp','flm/src/lib/xrt/qwen3_5vl_npu.lib','flm/src/lib/xrt/q4_npu_eXpress.lib','xrt_coreutil.lib','flm/src/lib/xrt/aiebu_static.lib')
 run(*cl,'/std:c++17','/Illama/include','/Illama/ggml/include','/Fe:package/vulkan-worker.exe','src/vulkan_worker.cpp','llama.lib','ggml.lib','ggml-base.lib')
 run(sys.executable,'-m','PyInstaller','--onefile','--name','bridge','--distpath',p,'tools/run.py')
 run(p/'bridge.exe','--help')
+import importlib.metadata
+shutil.copy(Path(sys.base_prefix)/'LICENSE.txt',p/'LICENSE.python.txt')
+for dep in ('numpy','pyinstaller'):
+    info=importlib.metadata.distribution(dep)
+    for f in info.files:
+        if '.dist-info/licenses/' in str(f):
+            dest=p/'notices'/dep/Path(*f.parts[2:])
+            dest.parent.mkdir(parents=True,exist_ok=True)
+            shutil.copy(info.locate_file(f),dest)
+
 for file in [p/n for n in ['flm.exe','vulkan-worker.exe','cpu.dll','vulkan.dll','llama.dll','ggml.dll','ggml-base.dll','qwen3_5vl_npu.dll','q4_npu_eXpress.dll']]:
     dlls=[i.dll.decode() for i in pefile.PE(str(file),fast_load=False).DIRECTORY_ENTRY_IMPORT]
     print(file,dlls,flush=True)
