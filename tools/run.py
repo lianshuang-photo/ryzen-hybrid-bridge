@@ -78,7 +78,7 @@ class VulkanWorker:
         self.output = queue.Queue()
         threading.Thread(target=self._read, daemon=True).start()
         version, _, _ = self.wait_for("READY")
-        if stream and version != " pieces-v1":
+        if stream and version != " pieces-v2":
             raise RuntimeError("Rebuild the Vulkan worker for stdio streaming")
 
     def _read(self):
@@ -126,10 +126,12 @@ class VulkanWorker:
         self.process.stdin.flush()
         self.wait_for("RESET")
 
-    def generate(self, mode, prompt, output, state="-", start=None, *, use_cache=False):
+    def generate(self, mode, prompt, output, state="-", start=None, *, use_cache=False, sampling=None):
         if start is None:
             start = time.perf_counter()
         extra = (output, 1) if use_cache else (output,)
+        if sampling is not None:
+            extra = (output, int(use_cache), *sampling)
         metrics, answer, first = self.request(mode, prompt, state, "RESULT ", *extra)
         result = json.loads(metrics)
         if result["generated"] and first is None:
@@ -151,6 +153,8 @@ def handoff(args, vulkan, flm, channel, prompt):
     prefix_cache = getattr(args, "prefix_cache", False)
     max_gpu_delta = getattr(args, "max_gpu_delta", 512) if prefix_cache else 0
     cache_kw = {"use_cache": True} if prefix_cache else {}
+    if getattr(args, "sampling", None) is not None:
+        cache_kw["sampling"] = args.sampling
     request = Path(tempfile.mkdtemp(prefix="request-", dir=channel))
     timed_out = False
     try:
@@ -302,11 +306,52 @@ def send_event(**event):
     print(json.dumps(event), flush=True)
 
 
+def sampling_args(options):
+    if options is None:
+        return None
+    if not isinstance(options, dict):
+        raise ValueError("Invalid sampling options")
+
+    def number(name, default, low, high):
+        value = options.get(name, default)
+        if type(value) not in (int, float) or not low <= value <= high:
+            raise ValueError(f"Invalid {name}")
+        return value
+
+    top_k = number("topK", 0, 0, 2147483647)
+    if type(top_k) is not int:
+        raise ValueError("Invalid topK")
+    seed = number("seed", 4294967295, 0, 4294967295)
+    if type(seed) is not int:
+        raise ValueError("Invalid seed")
+    return (number("temperature", 0, 0, 100), top_k, number("topP", 1, 0, 1),
+            number("repeatPenalty", 1, 0.01, 100), number("frequencyPenalty", 0, -2, 2),
+            number("presencePenalty", 0, -2, 2), number("minP", 0, 0, 1), seed)
+
+
+def generation_args(request):
+    sampling = sampling_args(request.get("sampling"))
+    budget = request.get("thinkingBudget", 0)
+    loops = request.get("detectLoops", False)
+    tools = request.get("stopAfterToolCalls", False)
+    stops = request.get("stopSequences", [])
+    if type(budget) is not int or not 0 <= budget <= CONTEXT_LENGTH or type(loops) is not bool or type(tools) is not bool:
+        raise ValueError("Invalid generation limits")
+    if not isinstance(stops, list) or len(stops) > 32 or not all(
+            isinstance(s, str) and 0 < len(s.encode()) <= 1024 for s in stops):
+        raise ValueError("Invalid stop sequences")
+    if not (sampling or budget or loops or tools or stops):
+        return None
+    return (*(sampling or sampling_args({})), budget, int(loops), int(tools), len(stops),
+            *(s.encode().hex() for s in stops))
+
+
 def serve(args, vulkan, flm, channel):
     send_event(ready=True)
     prompt = channel / "chat.txt"
     for line in sys.stdin.buffer:
         request = json.loads(line)
+        args.sampling = generation_args(request)
         args.context = request["context"]
         args.input_limit = request["inputLimit"]
         args.max_tokens = request["maxTokens"]
@@ -322,7 +367,7 @@ def serve(args, vulkan, flm, channel):
         finally:
             prompt.unlink(missing_ok=True)
         event = dict(input=result["input"], generated=result["generated"],
-                     length=result["generated"] >= args.max_tokens)
+                     length=result.get("loop", False) or (not result.get("stopped") and result["generated"] >= args.max_tokens))
         if request.get("includeDecodeTps") is True:
             event["decode_tps"] = result["decode_tps"]
         send_event(**event)

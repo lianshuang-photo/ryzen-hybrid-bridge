@@ -2,6 +2,8 @@
 #include "../src/flm_worker.cpp"
 #undef RYZEN_BRIDGE_EMBEDDED
 #include "../src/prefix_cache.hpp"
+#include "../src/generation_limits.hpp"
+#include <sstream>
 
 #include <cstdint>
 #include <cstdio>
@@ -445,7 +447,42 @@ static void test_flm_worker_npu_prefix_cache_serve() {
 
 } // namespace
 
+static void test_generation_limits() {
+    ryzen_bridge::GenerationLimits limits;
+    std::istringstream input("0 1 1 2 454e44 e4b8ad0a");
+    limits.read(input);
+    for (int i = 0; i < 95; ++i) CHECK(!limits.repeated(i % 3));
+    CHECK(!limits.advance(2, 96, false, false));
+    limits.thinking = 1024;
+    CHECK(limits.advance(0, 97, false, false));
+    CHECK(limits.thinking == 97);
+    CHECK(limits.advance(42, 98, true, true));
+    CHECK(!limits.thinking && limits.history.empty());
+    CHECK(limits.push("abcE") == "abc");
+    CHECK(limits.push("XEN") == "EX");
+    CHECK(limits.push("Dignored").empty());
+    CHECK(limits.stopped && limits.pending.empty());
+
+    ryzen_bridge::GenerationLimits overlap;
+    overlap.stops = {"ABCDE", "BC"};
+    CHECK(overlap.push("AB").empty());
+    CHECK(overlap.push("Cignored") == "A");
+    CHECK(overlap.stopped);
+
+    ryzen_bridge::GenerationLimits tools;
+    tools.tools = true;
+    const std::string call = "<tool_call>one</tool_call>";
+    const auto parallel = call + "\n" + call;
+    std::string visible;
+    for (const char c : parallel) visible += tools.push(std::string(1, c));
+    CHECK(visible == parallel && !tools.stopped);
+    CHECK(tools.push("\n```") == "\n```");
+    CHECK(tools.push(call + std::string(80, ' ')) == call + std::string(7, ' '));
+    CHECK(tools.stopped);
+}
+
 int main() {
+    test_generation_limits();
     test_shared_lineage_accounting_and_no_spurious_eviction();
     test_mru_touch_preserves_shared_trunk_across_five_questions();
     test_disjoint_lineage_lru_eviction();
