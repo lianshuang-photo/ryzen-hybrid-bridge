@@ -469,6 +469,24 @@ static void test_generation_limits() {
     CHECK(overlap.push("Cignored") == "A");
     CHECK(overlap.stopped);
 
+    for (const auto& stops : {std::vector<std::string>{"User:", "\nUser:"},
+                              std::vector<std::string>{"\nUser:", "User:"}}) {
+        ryzen_bridge::GenerationLimits suffix_bulk;
+        suffix_bulk.stops = stops;
+        CHECK(suffix_bulk.push("hello\nUser: trailing") == "hello");
+        CHECK(suffix_bulk.stopped && suffix_bulk.pending.empty());
+
+        ryzen_bridge::GenerationLimits suffix_stream;
+        suffix_stream.stops = stops;
+        std::string streamed;
+        for (const char c : std::string("hello\nUser: trailing")) {
+            streamed += suffix_stream.push(std::string(1, c));
+            if (suffix_stream.stopped) break;
+        }
+        CHECK(streamed == "hello");
+        CHECK(suffix_stream.stopped && suffix_stream.pending.empty());
+    }
+
     ryzen_bridge::GenerationLimits tools;
     tools.tools = true;
     const std::string call = "<tool_call>one</tool_call>";
@@ -479,6 +497,41 @@ static void test_generation_limits() {
     CHECK(tools.push("\n```") == "\n```");
     CHECK(tools.push(call + std::string(80, ' ')) == call + std::string(7, ' '));
     CHECK(tools.stopped);
+
+    ryzen_bridge::GenerationLimits tools_and_stop;
+    tools_and_stop.tools = true;
+    tools_and_stop.stops = {"\n\nUser:"};
+    CHECK(tools_and_stop.push(call + std::string(10, '\n')) == call + std::string(7, '\n'));
+    CHECK(tools_and_stop.stopped && tools_and_stop.pending.empty());
+
+    auto expect_read_error = [](const std::string& raw) {
+        ryzen_bridge::GenerationLimits bad;
+        std::istringstream ss(raw);
+        bool threw = false;
+        try {
+            bad.read(ss);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        CHECK(threw);
+    };
+    expect_read_error("-1 0 0 0");
+    expect_read_error("32769 0 0 0");
+    expect_read_error("0 2 0 0");
+    expect_read_error("0 0 0 -1");
+    expect_read_error("0 0 0 33");
+    expect_read_error("0 0 0 1");
+    expect_read_error("0 0 0 1 4");
+    expect_read_error("0 0 0 1 4A");
+    expect_read_error("0 0 0 1 zz");
+    expect_read_error("0 0 0 1 " + std::string(2050, 'a'));
+    expect_read_error("0 0 0 0 41");
+    expect_read_error("0 0 0 1 41 42");
+
+    ryzen_bridge::GenerationLimits trailing_ws;
+    std::istringstream ws_in("0 0 0 0   ");
+    trailing_ws.read(ws_in);
+    CHECK(trailing_ws.stops.empty());
 }
 
 int main() {

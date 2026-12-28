@@ -28,7 +28,7 @@ struct GenerationLimits {
             throw std::runtime_error("invalid generation limits");
         for (int i = 0; i < count; ++i) {
             std::string hex;
-            if (!(request >> hex) || hex.size() % 2 || hex.size() > 2048 ||
+            if (!(request >> hex) || hex.empty() || hex.size() % 2 || hex.size() > 2048 ||
                 hex.find_first_not_of("0123456789abcdef") != std::string::npos)
                 throw std::runtime_error("invalid stop sequence");
             std::string stop;
@@ -36,6 +36,8 @@ struct GenerationLimits {
                 stop.push_back(static_cast<char>(std::stoi(hex.substr(j, 2), nullptr, 16)));
             stops.push_back(stop);
         }
+        if (!(request >> std::ws).eof())
+            throw std::runtime_error("invalid generation limits");
     }
 
     // Require at least six exact cycles and 96 tokens before intervening.
@@ -87,21 +89,27 @@ struct GenerationLimits {
         std::string visible;
         for (char c : piece) {
             if (tools && !thinking) observe_tool(c);
-            if (stopped) break;
+            if (stopped) {
+                visible += pending;
+                pending.clear();
+                break;
+            }
             pending += c;
             size_t keep = 0;
+            size_t matched = 0;
             for (const auto& stop : stops) {
                 for (size_t k = std::min(stop.size(), pending.size()); k > 0; --k) {
                     if (pending.compare(pending.size() - k, k, stop, 0, k)) continue;
-                    if (k == stop.size()) {
-                        visible.append(pending, 0, pending.size() - k);
-                        pending.clear();
-                        stopped = true;
-                        return visible;
-                    }
-                    keep = std::max(keep, k);
+                    if (k == stop.size()) matched = std::max(matched, k);
+                    else keep = std::max(keep, k);
                     break;
                 }
+            }
+            if (matched) {
+                visible.append(pending, 0, pending.size() - matched);
+                pending.clear();
+                stopped = true;
+                return visible;
             }
             visible.append(pending, 0, pending.size() - keep);
             pending.erase(0, pending.size() - keep);
